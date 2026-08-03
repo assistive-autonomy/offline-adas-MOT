@@ -26,6 +26,13 @@ cp "$MODEL_SOURCE/build/"{camera.backbone.plan,camera.vtransform.plan,fuser.plan
   "$MODEL_TARGET/build/"
 ```
 
+Build the ROS 2 workspace after cloning, moving, or renaming the repository:
+
+```bash
+cd "$HOME/offline-adas-MOT"
+./scripts/build_ros_workspace.sh
+```
+
 Run the complete pipeline from an absolute FastLIO bag path:
 
 ```bash

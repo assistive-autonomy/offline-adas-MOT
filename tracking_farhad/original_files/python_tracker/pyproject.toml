@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tracking-farhad-python"
+version = "1.0.0"
+description = "Python port of the tracking_farhad MATLAB tracker"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+]
+
+[project.scripts]
+tracking-farhad = "tracking_farhad.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tracking_farhad*"]

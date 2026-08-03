@@ -324,6 +324,85 @@ def _fill_outliers_pchip(values: np.ndarray, window: int) -> np.ndarray:
     return result
 
 
+def _fill_outliers_linear(values: np.ndarray, window: int) -> np.ndarray:
+    """Match ``filloutliers(..., 'linear', 'movmedian', window)``."""
+    result = np.asarray(values, dtype=float).copy()
+    outliers = _moving_median_outliers(result, window)
+    samples = np.arange(result.shape[0], dtype=float)
+    for column in range(result.shape[1]):
+        bad = outliers[:, column]
+        if not np.any(bad):
+            continue
+        good = ~bad
+        if np.count_nonzero(good) >= 2:
+            result[bad, column] = np.interp(
+                samples[bad], samples[good], result[good, column]
+            )
+        elif np.any(good):
+            result[bad, column] = result[good, column][0]
+    return result
+
+
+def _linear_interpolate(
+    sample_indices: np.ndarray, values: np.ndarray, targets: np.ndarray
+) -> np.ndarray:
+    """Linearly interpolate columns at queries inside the source range."""
+    source = np.asarray(values, dtype=float)
+    vector = source.ndim == 1
+    matrix = source.reshape((-1, 1)) if vector else source
+    result = np.empty((len(targets), matrix.shape[1]), dtype=float)
+    for column in range(matrix.shape[1]):
+        result[:, column] = np.interp(
+            targets, sample_indices, matrix[:, column]
+        )
+    return result[:, 0] if vector else result
+
+
+def _moving_median(values: np.ndarray, window: int) -> np.ndarray:
+    """Equivalent of ``smoothdata(..., 'movmedian', window)``."""
+    source = np.asarray(values, dtype=float)
+    result = np.empty_like(source)
+    for row in range(len(source)):
+        start, stop = _matlab_window_bounds(row, len(source), window)
+        result[row] = np.median(source[start:stop], axis=0)
+    return result
+
+
+def _matlab_round_positive(value: float) -> int:
+    """MATLAB rounds a positive half-integer away from zero."""
+    return int(math.floor(value + 0.5))
+
+
+def _percentile_75(values: np.ndarray) -> float:
+    """MATLAB ``prctile(values, 75)`` (its historical type-5 method)."""
+    ordered = np.sort(np.asarray(values, dtype=float))
+    if len(ordered) == 1:
+        return float(ordered[0])
+    rank = 0.75 * len(ordered) + 0.5
+    if rank <= 1.0:
+        return float(ordered[0])
+    if rank >= len(ordered):
+        return float(ordered[-1])
+    lower = int(math.floor(rank)) - 1
+    fraction = rank - math.floor(rank)
+    return float(
+        ordered[lower]
+        + fraction * (ordered[lower + 1] - ordered[lower])
+    )
+
+
+def _moving_sum_shrink(values: np.ndarray, radius: int) -> np.ndarray:
+    """Match ``movsum(x, [radius radius], 'Endpoints', 'shrink')``."""
+    source = np.asarray(values, dtype=float)
+    cumulative = np.concatenate(([0.0], np.cumsum(source)))
+    result = np.empty(len(source), dtype=float)
+    for index in range(len(source)):
+        first = max(0, index - radius)
+        last = min(len(source), index + radius + 1)
+        result[index] = cumulative[last] - cumulative[first]
+    return result
+
+
 def _matlab_sign(value: float) -> float:
     if value > 0.0:
         return 1.0
@@ -490,6 +569,254 @@ def _gradient(values: np.ndarray) -> np.ndarray:
     return result
 
 
+def _effective_smoothing_window(requested: int, count: int) -> int:
+    return min(
+        2 * ((requested - 1) // 2) + 1,
+        2 * ((count - 1) // 2) + 1,
+    )
+
+
+def _position_noise_level(
+    clean_position: np.ndarray,
+    observed_indices: np.ndarray,
+    timeline: np.ndarray,
+    fitted_position: np.ndarray,
+) -> float:
+    if len(observed_indices) <= 1:
+        return 0.0
+    fitted_at_observations = _linear_interpolate(
+        timeline.astype(float),
+        fitted_position,
+        observed_indices.astype(float),
+    )
+    residual = clean_position - fitted_at_observations
+    residual_median = np.median(residual, axis=0)
+    residual_mad = 1.4826 * np.median(
+        np.abs(residual - residual_median), axis=0
+    )
+    noise = math.hypot(float(residual_mad[0]), float(residual_mad[1]))
+    return noise if math.isfinite(noise) else 0.0
+
+
+def _classify_dynamic_track(
+    x: np.ndarray,
+    y: np.ndarray,
+    observed_indices: np.ndarray,
+    group: int,
+    smoothing_window: int,
+    pedestrian_movement_threshold: float,
+) -> tuple[bool, float]:
+    """Port the noise-aware static/dynamic decision in track_correction.m."""
+    clean_position = np.column_stack((x, y)).astype(float)
+    observation_count = len(observed_indices)
+    observation_window = min(smoothing_window, observation_count)
+    observation_window = 2 * ((observation_window - 1) // 2) + 1
+    if observation_window >= 3:
+        clean_position = _fill_outliers_linear(
+            clean_position, observation_window
+        )
+
+    timeline = np.arange(
+        observed_indices[0], observed_indices[-1] + 1, dtype=int
+    )
+    if observation_count == 1:
+        motion_position = np.repeat(
+            clean_position, len(timeline), axis=0
+        )
+    else:
+        motion_position = _linear_interpolate(
+            observed_indices.astype(float),
+            clean_position,
+            timeline.astype(float),
+        )
+    motion_window = _effective_smoothing_window(
+        smoothing_window, len(timeline)
+    )
+    if motion_window >= 3:
+        motion_position = _sgolay(motion_position, motion_window)
+
+    noise_level = _position_noise_level(
+        clean_position,
+        observed_indices,
+        timeline,
+        motion_position,
+    )
+    motion_count = len(motion_position)
+    if motion_count < 2:
+        return False, noise_level
+
+    desired_lag = max(1, _matlab_round_positive(1.0 / DT))
+    lag_frames = min(desired_lag, motion_count - 1)
+    lag_time = lag_frames * DT
+    displacement_vectors = (
+        motion_position[lag_frames:] - motion_position[:-lag_frames]
+    )
+    lag_displacement = np.hypot(
+        displacement_vectors[:, 0], displacement_vectors[:, 1]
+    )
+    lag_speed = lag_displacement / lag_time
+
+    minimum_lag_displacement = (
+        max(pedestrian_movement_threshold, 0.20),
+        0.50,
+        0.35,
+    )
+    lag_threshold = max(
+        minimum_lag_displacement[group - 1], 3.5 * noise_level
+    )
+    moving_long = lag_displacement > lag_threshold
+    moving_fraction = float(np.mean(moving_long))
+    robust_lag_speed = _percentile_75(lag_speed)
+    if np.any(moving_long):
+        moving_vectors = displacement_vectors[moving_long]
+        moving_distances = lag_displacement[moving_long]
+        vector_sum = np.sum(moving_vectors, axis=0)
+        direction_consistency = math.hypot(
+            float(vector_sum[0]), float(vector_sum[1])
+        ) / max(float(np.sum(moving_distances)), EPS)
+    else:
+        direction_consistency = 0.0
+
+    edge_count = max(
+        1,
+        min(
+            _matlab_round_positive(0.15 * motion_count),
+            desired_lag,
+        ),
+    )
+    start_position = np.median(motion_position[:edge_count], axis=0)
+    end_position = np.median(motion_position[-edge_count:], axis=0)
+    net_displacement = math.hypot(
+        float(end_position[0] - start_position[0]),
+        float(end_position[1] - start_position[1]),
+    )
+    track_duration = max(
+        float(timeline[-1] - timeline[0]) * DT,
+        DT,
+    )
+    net_speed = net_displacement / track_duration
+
+    minimum_net_displacement = (
+        max(2.0 * pedestrian_movement_threshold, 0.45),
+        1.00,
+        0.65,
+    )
+    net_threshold = max(
+        minimum_net_displacement[group - 1], 4.0 * noise_level
+    )
+    minimum_net_speed = (0.08, 0.15, 0.10)
+    minimum_moving_fraction = (0.25, 0.15, 0.20)
+    minimum_robust_speed = (0.20, 0.50, 0.35)
+    minimum_direction_consistency = (0.30, 0.40, 0.35)
+
+    clear_net_motion = (
+        net_displacement > net_threshold
+        and net_speed > minimum_net_speed[group - 1]
+    )
+    sustained_motion = (
+        moving_fraction >= minimum_moving_fraction[group - 1]
+        and robust_lag_speed >= minimum_robust_speed[group - 1]
+        and (
+            direction_consistency
+            >= minimum_direction_consistency[group - 1]
+            or moving_fraction >= 0.60
+        )
+    )
+    return clear_net_motion or sustained_motion, noise_level
+
+
+def _noise_aware_yaw(
+    values: np.ndarray,
+    group: int,
+    smoothing_window: int,
+    noise_level: float,
+    yaw_freeze_speed: tuple[float, float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return MATLAB's speed-gated path yaw and its reliability mask."""
+    count = len(values)
+    reliable = np.zeros(count, dtype=bool)
+    if count < 2:
+        return values[:, 4].copy(), reliable
+
+    path = values[:, :2]
+    if smoothing_window >= 3:
+        path = _sgolay(path, smoothing_window)
+
+    direction_seconds = (0.60, 1.20, 0.80)
+    span = max(
+        2,
+        _matlab_round_positive(direction_seconds[group - 1] / DT),
+    )
+    span = min(span, count - 1)
+    rows = np.arange(count, dtype=int)
+    left = rows - span // 2
+    right = left + span
+    before = left < 0
+    left[before] = 0
+    right[before] = span
+    after = right >= count
+    right[after] = count - 1
+    left[after] = count - 1 - span
+
+    direction = path[right] - path[left]
+    displacement = np.hypot(direction[:, 0], direction[:, 1])
+    direction_time = span * DT
+    speed = displacement / direction_time
+    freeze_speed = yaw_freeze_speed[group - 1]
+    strong_displacement = max(
+        freeze_speed * direction_time, 4.0 * noise_level
+    )
+    weak_displacement = max(
+        0.70 * freeze_speed * direction_time, 3.0 * noise_level
+    )
+    strong = (speed > freeze_speed) & (
+        displacement > strong_displacement
+    )
+    weak = (speed > 0.70 * freeze_speed) & (
+        displacement > weak_displacement
+    )
+
+    support_seconds = (0.30, 0.50, 0.40)
+    minimum_support = max(
+        2,
+        _matlab_round_positive(support_seconds[group - 1] / DT),
+    )
+    support = _moving_sum_shrink(strong, minimum_support - 1)
+    confirmed = strong & (support >= minimum_support)
+
+    active = False
+    for index in range(count):
+        if active:
+            if weak[index]:
+                reliable[index] = True
+            else:
+                active = False
+        elif confirmed[index]:
+            active = True
+            reliable[index] = True
+
+    if not np.any(reliable):
+        return values[:, 4].copy(), reliable
+
+    path_yaw = np.unwrap(np.arctan2(direction[:, 1], direction[:, 0]))
+    median_window = min(5, 2 * ((count - 1) // 2) + 1)
+    if median_window >= 3:
+        path_yaw = _moving_median(path_yaw, median_window)
+
+    yaw = np.empty(count, dtype=float)
+    first_reliable = int(np.flatnonzero(reliable)[0])
+    yaw[: first_reliable + 1] = path_yaw[first_reliable]
+    for index in range(first_reliable + 1, count):
+        if reliable[index]:
+            difference = (
+                path_yaw[index] - yaw[index - 1] + math.pi
+            ) % (2.0 * math.pi) - math.pi
+            yaw[index] = yaw[index - 1] + difference
+        else:
+            yaw[index] = yaw[index - 1]
+    return yaw, reliable
+
+
 def _track_indices(track: Track) -> np.ndarray:
     return np.asarray(
         [index for index, box in enumerate(track) if box is not None], dtype=int
@@ -498,10 +825,10 @@ def _track_indices(track: Track) -> np.ndarray:
 
 def track_correction(
     tracks: Tracks,
-    motion_thresholds: tuple[float, float, float],
     smoothing_window: int,
     minimum_track_length: int,
     pedestrian_movement_threshold: float,
+    yaw_freeze_speed: tuple[float, float, float],
 ) -> Tracks:
     tracks = [
         track
@@ -514,14 +841,20 @@ def track_correction(
         boxes = [track[index] for index in indices]
         x = np.asarray([box["center_x"] for box in boxes], dtype=float)
         y = np.asarray([box["center_y"] for box in boxes], dtype=float)
-        group_counts = Counter(class_group(str(box["object_class"])) for box in boxes)
+        group_counts = Counter(
+            class_group(str(box["object_class"])) for box in boxes
+        )
         max_count = max(group_counts.values())
         group = min(
             value for value, count in group_counts.items() if count == max_count
         )
-        dynamic = (
-            max(float(np.ptp(x)), float(np.ptp(y))) / len(indices)
-            > motion_thresholds[group - 1]
+        dynamic, noise_level = _classify_dynamic_track(
+            x,
+            y,
+            indices,
+            group,
+            smoothing_window,
+            pedestrian_movement_threshold,
         )
         targets = np.arange(indices[0], indices[-1] + 1, dtype=int)
         sources = _nearest_sources(indices, targets)
@@ -577,36 +910,19 @@ def track_correction(
                 values, min(smoothing_window, len(indices))
             )
         values = _pchip_interpolate(indices, values, targets)
-        window = min(
-            2 * ((smoothing_window - 1) // 2) + 1,
-            2 * ((len(targets) - 1) // 2) + 1,
+        window = _effective_smoothing_window(
+            smoothing_window, len(targets)
         )
         if window >= 3:
             values = _sgolay(values, window)
 
-        count = len(targets)
-        stride = max(1, window // 2)
-        rows = np.arange(count)
-        path = values[:, :2]
-        if window >= 3:
-            path = _sgolay(path, window)
-        delta = path[np.minimum(count - 1, rows + stride)] - path[
-            np.maximum(0, rows - stride)
-        ]
-        movement_threshold = (
-            pedestrian_movement_threshold if group == 1 else EPS
+        yaw, reliable_yaw = _noise_aware_yaw(
+            values,
+            group,
+            window,
+            noise_level,
+            yaw_freeze_speed,
         )
-        moving = np.hypot(delta[:, 0], delta[:, 1]) > movement_threshold
-        if np.any(moving):
-            yaw = np.full(count, np.nan)
-            yaw[moving] = np.unwrap(np.arctan2(delta[moving, 1], delta[moving, 0]))
-            present = np.flatnonzero(~np.isnan(yaw))
-            yaw = np.interp(rows, present, yaw[present])
-            if window >= 3:
-                yaw = _sgolay(yaw, window)
-        else:
-            yaw = values[:, 4]
-
         velocity_x = _gradient(values[:, 0])
         velocity_y = _gradient(values[:, 1])
         velocity = velocity_x * np.cos(yaw) + velocity_y * np.sin(yaw)
@@ -614,6 +930,8 @@ def track_correction(
         if window >= 3:
             velocity = _sgolay(velocity, window)
             omega = _sgolay(omega, window)
+        if np.any(reliable_yaw):
+            omega[~reliable_yaw] = 0.0
         values[:, 2:4] = np.maximum(values[:, 2:4], EPS)
 
         for target_offset, target in enumerate(targets):
@@ -966,9 +1284,9 @@ def resolve_final_fragmentation(
     speed_threshold: float,
     yaw_threshold: float,
     smoothing_window: int,
-    minimum_movement: float,
+    yaw_freeze_speed: tuple[float, float, float],
 ) -> Tracks:
-    maximum_gap = round(maximum_gap_seconds / DT)
+    maximum_gap = _matlab_round_positive(maximum_gap_seconds / DT)
     while True:
         best = math.inf
         pair: tuple[int, int] | None = None
@@ -1102,72 +1420,78 @@ def resolve_final_fragmentation(
             first_track[int(frame)] = box
         del tracks[second_index]
 
-    # MATLAB repeats the dynamic refit after all fragmentation merges.
+    # MATLAB repeats the noise-aware dynamic refit after all merges.
     for track in tracks:
         indices = _track_indices(track)
         if len(indices) == 0 or track[int(indices[0])]["is_static"]:
             continue
         boxes = [track[index] for index in indices]
+        group_counts = Counter(
+            class_group(str(box["object_class"])) for box in boxes
+        )
+        maximum_count = max(group_counts.values())
+        group = min(
+            value
+            for value, count in group_counts.items()
+            if count == maximum_count
+        )
         targets = np.arange(indices[0], indices[-1] + 1, dtype=int)
         sources = _nearest_sources(indices, targets)
-        values = np.column_stack(
+        observed_values = np.column_stack(
             (
                 [box["center_x"] for box in boxes],
                 [box["center_y"] for box in boxes],
                 [box["length"] for box in boxes],
                 [box["width"] for box in boxes],
+                np.unwrap(
+                    2.0
+                    * np.asarray(
+                        [box["yaw_rad"] for box in boxes], dtype=float
+                    )
+                )
+                / 2.0,
             )
         ).astype(float)
         if len(indices) > 2:
-            values = _fill_outliers_pchip(
-                values, min(smoothing_window, len(indices))
+            observed_values = _fill_outliers_pchip(
+                observed_values, min(smoothing_window, len(indices))
             )
-        values = _pchip_interpolate(indices, values, targets)
-        window = min(
-            2 * ((smoothing_window - 1) // 2) + 1,
-            2 * ((len(targets) - 1) // 2) + 1,
+        clean_position = observed_values[:, :2].copy()
+        if len(indices) == 1:
+            values = np.repeat(
+                observed_values, len(targets), axis=0
+            )
+        else:
+            values = _pchip_interpolate(
+                indices, observed_values, targets
+            )
+        window = _effective_smoothing_window(
+            smoothing_window, len(targets)
         )
         if window >= 3:
             values = _sgolay(values, window)
-        count = len(targets)
-        stride = max(1, window // 2)
-        rows = np.arange(count)
-        delta = values[np.minimum(count - 1, rows + stride), :2] - values[
-            np.maximum(0, rows - stride), :2
-        ]
-        moving = np.hypot(delta[:, 0], delta[:, 1]) > minimum_movement
-        yaw_is_row = False
-        if np.any(moving):
-            yaw = np.full(count, np.nan)
-            yaw[moving] = np.unwrap(np.arctan2(delta[moving, 1], delta[moving, 0]))
-            present = np.flatnonzero(~np.isnan(yaw))
-            yaw = np.interp(rows, present, yaw[present])
-        else:
-            source_yaw = np.unwrap(
-                2.0 * np.asarray([box["yaw_rad"] for box in boxes], dtype=float)
-            ) / 2.0
-            yaw = np.interp(targets, indices, source_yaw)
-            # interp1 receives row-vector query points in the MATLAB source.
-            # Its row result implicitly expands against the column gradients,
-            # producing an N-by-N velocity matrix. The subsequent linear
-            # indexing exports its first column, i.e. every sample projected
-            # onto yaw(1). Preserve that source behavior for exact parity.
-            yaw_is_row = True
-        if window >= 3:
-            yaw = _sgolay(yaw, window)
+        noise_level = _position_noise_level(
+            clean_position,
+            indices,
+            targets,
+            values[:, :2],
+        )
+        yaw, reliable_yaw = _noise_aware_yaw(
+            values,
+            group,
+            window,
+            noise_level,
+            yaw_freeze_speed,
+        )
         velocity_x = _gradient(values[:, 0])
         velocity_y = _gradient(values[:, 1])
-        if yaw_is_row:
-            velocity = (
-                velocity_x * math.cos(float(yaw[0]))
-                + velocity_y * math.sin(float(yaw[0]))
-            )
-        else:
-            velocity = velocity_x * np.cos(yaw) + velocity_y * np.sin(yaw)
+        velocity = velocity_x * np.cos(yaw) + velocity_y * np.sin(yaw)
         omega = _gradient(yaw)
         if window >= 3:
             velocity = _sgolay(velocity, window)
             omega = _sgolay(omega, window)
+        if np.any(reliable_yaw):
+            omega[~reliable_yaw] = 0.0
         values[:, 2:4] = np.maximum(values[:, 2:4], EPS)
         for target_offset, target in enumerate(targets):
             box = copy(boxes[int(sources[target_offset])])
@@ -1236,10 +1560,19 @@ def track_frames(frames: list[dict[str, Any]]) -> Tracks:
             (4, 8, 6),
             (1.0, 4.0, 4.0),
         )
-    tracks = track_correction(tracks, (0.05, 0.3, 0.2), 10, 2, 0.2)
+    yaw_freeze_speed = (0.15, 1.50, 0.50)
+    tracks = track_correction(
+        tracks, 10, 2, 0.2, yaw_freeze_speed
+    )
     tracks = clear_static_overlap(tracks, 0.25, 0.5, math.pi / 6.0)
     tracks = resolve_final_fragmentation(
-        tracks, 2.0, 1.0, 2.0, math.pi / 4.0, 10, 0.2
+        tracks,
+        2.0,
+        1.0,
+        2.0,
+        math.pi / 4.0,
+        10,
+        yaw_freeze_speed,
     )
     final_class_adjustment(tracks)
     return tracks
