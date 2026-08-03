@@ -33,9 +33,23 @@ cd "$HOME/offline-adas-MOT/ds3d/deepstream-3d-lidar-sensor-fusion/ros2/bevfusion
 ./run_full_pipeline.sh "/absolute/path/to/INPUT_BAG"
 ```
 
-The command builds the three ROS 2 packages in
-`$HOME/offline-adas-MOT/bevfusion_pipeline_ws`. The final
-`INPUT_BAG_bev_tracked` bag and JSON files are written beside the input bag.
+On EIDF, where ROS 2 Jazzy runs in the dedicated orchestration container, use
+the repository-level wrapper instead:
+
+```bash
+cd "$HOME/workspaces/offline-adas-MOT"
+./run_full_pipeline_docker.sh "/absolute/path/to/INPUT_BAG"
+```
+
+The Docker wrapper always writes pipeline outputs under
+`/mnt/data/bevfusion_data/output`. It derives the output name from the input;
+for example, `/mnt/data/slam_output` produces
+`/mnt/data/bevfusion_data/output/slam_output_bev_tracked`.
+
+Both commands build the three ROS 2 packages in the repository-level
+`bevfusion_pipeline_ws`. The native command writes the final
+`INPUT_BAG_bev_tracked` bag and JSON files beside the input bag; the EIDF
+Docker wrapper uses the fixed output directory described above.
 
 To view a completed bag, open a new terminal and run:
 
