@@ -1,4 +1,4 @@
-# DeepStream 9.1 BEVFusion tracking pipeline
+# Offline ADAS Multi-Object Tracking Pipeline
 
 Clone the repository:
 

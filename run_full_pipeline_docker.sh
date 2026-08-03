@@ -66,6 +66,7 @@ if [[ -z "${BAG_NAME}" || "${BAG_NAME}" == "." || "${BAG_NAME}" == "/" ]]; then
 fi
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+PIPELINE_ENTRY_POINT="${PROJECT_ROOT}/ds3d/deepstream-3d-lidar-sensor-fusion/ros2/bevfusion_full_pipeline/run_full_pipeline.sh"
 OUTPUT_BAG="${OUTPUT_ROOT}/${BAG_NAME}_bev"
 
 for PATH_VALUE in "${INPUT_BAG}" "${PROJECT_ROOT}" "${OUTPUT_ROOT}"; do
@@ -81,8 +82,8 @@ if [[ -d "${INPUT_BAG}" && ( \
   echo "Input directory cannot contain the fixed output root: ${INPUT_BAG}" >&2
   exit 2
 fi
-if [[ ! -x "${PROJECT_ROOT}/run_full_pipeline.sh" ]]; then
-  echo "Repository pipeline entry point is unavailable: ${PROJECT_ROOT}/run_full_pipeline.sh" >&2
+if [[ ! -x "${PIPELINE_ENTRY_POINT}" ]]; then
+  echo "Pipeline entry point is unavailable: ${PIPELINE_ENTRY_POINT}" >&2
   exit 1
 fi
 
@@ -167,6 +168,6 @@ docker run --rm "${TTY_OPTIONS[@]}" --init \
   --mount "type=bind,source=${OUTPUT_ROOT},target=${OUTPUT_ROOT}" \
   --workdir "${PROJECT_ROOT}" \
   "${ROS_IMAGE}" \
-  ./run_full_pipeline.sh "${INPUT_BAG}" \
+  "${PIPELINE_ENTRY_POINT}" "${INPUT_BAG}" \
     --docker-image "${BEVFUSION_IMAGE}" \
     --output-bag "${OUTPUT_BAG}"
