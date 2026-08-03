@@ -1,0 +1,11 @@
+# The image build compiles CUDA-BEVFusion from its pinned upstream commit.
+# Host model artifacts are mounted later and must never enter the build context.
+model_root/
+Lidar_AI_Solution/
+*.log
+*.plan
+*.engine
+*.onnx
+*.pth
+*.pt
+*.zip

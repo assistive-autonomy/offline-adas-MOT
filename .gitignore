@@ -1,0 +1,47 @@
+# ROS 2 build products and generated source links
+/bevfusion_pipeline_ws/
+
+# GPU/TensorRT-specific and downloaded BEVFusion model artifacts
+/ds3d/deepstream-3d-lidar-sensor-fusion/bevfusion/model_root/*
+!/ds3d/deepstream-3d-lidar-sensor-fusion/bevfusion/model_root/README.md
+
+# Converted datasets, bags, inference artifacts, and logs
+/ds3d/deepstream-3d-lidar-sensor-fusion/data/
+/ds3d/deepstream-3d-lidar-sensor-fusion/runtime/
+/ds3d/deepstream-3d-lidar-sensor-fusion/v2xfusion/
+*.mcap
+*.db3
+*.bag
+*.plan
+*.engine
+*.onnx
+*.pth
+*.pt
+*.zip
+*.tar
+*.tar.gz
+*.log
+*.csv
+metadata.yaml
+*_detections.jsonl
+*_tracking_results_python.json
+*_tracking_associations.json
+*.pipeline_report.json
+*_bev*/
+/ds3d/deepstream-3d-lidar-sensor-fusion/bevfusion/.bevfusion-model-build.*/
+
+# Python/test/build caches
+**/__pycache__/
+**/.pytest_cache/
+*.py[cod]
+*.egg-info/
+.coverage
+htmlcov/
+
+# Local environments and editor files
+.venv/
+venv/
+.env
+.DS_Store
+*~
+*.original

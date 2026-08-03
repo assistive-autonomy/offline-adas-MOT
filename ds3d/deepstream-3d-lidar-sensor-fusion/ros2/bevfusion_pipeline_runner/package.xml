@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>bevfusion_pipeline_runner</name>
+  <version>0.1.0</version>
+  <description>One-command orchestration for the offline BEVFusion rosbag pipeline.</description>
+  <maintainer email="farhad@example.com">Farhad</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>bevfusion_bag_converter</exec_depend>
+  <exec_depend>bevfusion_full_pipeline</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>ros2bag</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

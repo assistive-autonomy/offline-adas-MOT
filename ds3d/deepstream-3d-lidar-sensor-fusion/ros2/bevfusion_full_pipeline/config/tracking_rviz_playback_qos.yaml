@@ -1,0 +1,96 @@
+# Reliable playback for the raw and registered point clouds and the 3D results.
+/cloud_registered:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/sensor/lidar/top/points:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/sensor/lidar/front/points:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/sensor/lidar/left/points:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/sensor/lidar/right/points:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/tracks:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/detections:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/cameras/fsp_l/detections/compressed:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/cameras/rspf_l/detections/compressed:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/cameras/lspf_r/detections/compressed:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/cameras/rsp_l/detections/compressed:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/cameras/lspr_l/detections/compressed:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/bevfusion/cameras/rspr_r/detections/compressed:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/path:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: volatile
+
+/tf:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: volatile
+
+/tf_static:
+  history: keep_last
+  depth: 300
+  reliability: reliable
+  durability: transient_local
