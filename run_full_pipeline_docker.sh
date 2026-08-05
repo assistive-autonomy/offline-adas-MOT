@@ -1,30 +1,106 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly OUTPUT_ROOT="/mnt/data/bevfusion_data/output"
 readonly ROS_IMAGE="offline-adas-ros-jazzy:local"
 readonly BEVFUSION_IMAGE="deepstream-triton-bevfusion:9.1-a100"
 readonly DOCKER_SOCKET="/var/run/docker.sock"
+readonly ORCHESTRATION_CONTAINER_NAME="offline_adas_full_pipeline"
+
+PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly PROJECT_ROOT
+readonly CONFIG_FILE="${PIPELINE_CONFIG_FILE:-${PROJECT_ROOT}/config/full_pipeline_docker.yaml}"
 
 usage() {
-  echo "Usage: $0 /absolute/path/to/INPUT_BAG" >&2
+  echo "Usage: $0" >&2
+  echo "Configure input_bag and output_bag in: ${CONFIG_FILE}" >&2
 }
 
-if [[ $# -ne 1 ]]; then
+if [[ $# -ne 0 ]]; then
   usage
   exit 2
 fi
 
-if [[ "$1" != /* ]]; then
-  echo "Input bag path must be absolute: $1" >&2
+if [[ ! -f "${CONFIG_FILE}" ]]; then
+  echo "Pipeline config does not exist or is not a regular file: ${CONFIG_FILE}" >&2
   exit 2
 fi
-if [[ ! -e "$1" ]]; then
-  echo "Input bag does not exist: $1" >&2
+if [[ ! -r "${CONFIG_FILE}" ]]; then
+  echo "Pipeline config is not readable: ${CONFIG_FILE}" >&2
+  exit 2
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required to read the pipeline YAML config." >&2
+  exit 1
+fi
+
+CONFIG_OUTPUT=$(python3 - "${CONFIG_FILE}" <<'PY'
+import sys
+
+try:
+    import yaml
+except ImportError:
+    print(
+        "PyYAML is required to read the pipeline config; install python3-yaml.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def fail(message: str) -> None:
+    print(f"Invalid pipeline config: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+config_path = sys.argv[1]
+try:
+    with open(config_path, encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+except (OSError, yaml.YAMLError) as exc:
+    fail(str(exc))
+
+if not isinstance(config, dict):
+    fail("the YAML document must be a mapping")
+
+required_keys = ("input_bag", "output_bag")
+unknown_keys = [key for key in config if key not in required_keys]
+if unknown_keys:
+    fail(f"unknown key(s): {', '.join(map(str, unknown_keys))}")
+
+values = []
+for key in required_keys:
+    value = config.get(key)
+    if not isinstance(value, str) or not value.strip():
+        fail(f"{key} must be a non-empty string")
+    if any(character in value for character in ("\0", "\n", "\r")):
+        fail(f"{key} cannot contain NUL or newline characters")
+    values.append(value)
+
+print(*values, sep="\n")
+PY
+) || exit $?
+
+mapfile -t CONFIG_VALUES <<< "${CONFIG_OUTPUT}"
+if [[ ${#CONFIG_VALUES[@]} -ne 2 ]]; then
+  echo "Invalid pipeline config: expected input_bag and output_bag." >&2
+  exit 2
+fi
+CONFIG_INPUT_BAG=${CONFIG_VALUES[0]}
+CONFIG_OUTPUT_BAG=${CONFIG_VALUES[1]}
+
+if [[ "${CONFIG_INPUT_BAG}" != /* ]]; then
+  echo "Configured input_bag must be an absolute path: ${CONFIG_INPUT_BAG}" >&2
+  exit 2
+fi
+if [[ "${CONFIG_OUTPUT_BAG}" != /* ]]; then
+  echo "Configured output_bag must be an absolute path: ${CONFIG_OUTPUT_BAG}" >&2
+  exit 2
+fi
+if [[ ! -e "${CONFIG_INPUT_BAG}" ]]; then
+  echo "Configured input_bag does not exist: ${CONFIG_INPUT_BAG}" >&2
   exit 2
 fi
 
-INPUT_BAG=$(realpath -e -- "$1")
+INPUT_BAG=$(realpath -e -- "${CONFIG_INPUT_BAG}")
 if [[ -d "${INPUT_BAG}" ]]; then
   BAG_NAME=$(basename -- "${INPUT_BAG}")
 
@@ -48,9 +124,6 @@ if [[ -d "${INPUT_BAG}" ]]; then
     exit 2
   fi
 elif [[ -f "${INPUT_BAG}" && "${INPUT_BAG,,}" == *.mcap ]]; then
-  BAG_NAME=$(basename -- "${INPUT_BAG}")
-  BAG_NAME=${BAG_NAME%.*}
-  BAG_NAME=${BAG_NAME%_0}
   if [[ ! -r "${INPUT_BAG}" ]]; then
     echo "MCAP file is not readable: ${INPUT_BAG}" >&2
     exit 2
@@ -60,14 +133,13 @@ else
   exit 2
 fi
 
-if [[ -z "${BAG_NAME}" || "${BAG_NAME}" == "." || "${BAG_NAME}" == "/" ]]; then
-  echo "Could not derive a safe output name from: ${INPUT_BAG}" >&2
+OUTPUT_BAG=$(realpath -m -- "${CONFIG_OUTPUT_BAG}")
+OUTPUT_ROOT=$(dirname -- "${OUTPUT_BAG}")
+if [[ "${OUTPUT_BAG}" == "/" || "${OUTPUT_ROOT}" == "/" ]]; then
+  echo "Configured output_bag must not be the filesystem root or directly under it: ${OUTPUT_BAG}" >&2
   exit 2
 fi
-
-PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 PIPELINE_ENTRY_POINT="${PROJECT_ROOT}/ds3d/deepstream-3d-lidar-sensor-fusion/ros2/bevfusion_full_pipeline/run_full_pipeline.sh"
-OUTPUT_BAG="${OUTPUT_ROOT}/${BAG_NAME}_bev"
 
 for PATH_VALUE in "${INPUT_BAG}" "${PROJECT_ROOT}" "${OUTPUT_ROOT}"; do
   if [[ "${PATH_VALUE}" == *','* || "${PATH_VALUE}" == *$'\n'* ]]; then
@@ -75,11 +147,16 @@ for PATH_VALUE in "${INPUT_BAG}" "${PROJECT_ROOT}" "${OUTPUT_ROOT}"; do
     exit 2
   fi
 done
-if [[ -d "${INPUT_BAG}" && ( \
-  "${OUTPUT_ROOT}" == "${INPUT_BAG}" || \
-  "${OUTPUT_ROOT}" == "${INPUT_BAG}/"* \
-) ]]; then
-  echo "Input directory cannot contain the fixed output root: ${INPUT_BAG}" >&2
+if [[ "${OUTPUT_BAG}" == "${INPUT_BAG}" ]]; then
+  echo "Configured output_bag must differ from input_bag: ${OUTPUT_BAG}" >&2
+  exit 2
+fi
+if [[ -d "${INPUT_BAG}" && "${OUTPUT_BAG}" == "${INPUT_BAG}/"* ]]; then
+  echo "Configured output_bag cannot be inside the read-only input bag: ${OUTPUT_BAG}" >&2
+  exit 2
+fi
+if [[ -e "${OUTPUT_BAG}" && ! -d "${OUTPUT_BAG}" ]]; then
+  echo "Configured output_bag exists and is not a directory: ${OUTPUT_BAG}" >&2
   exit 2
 fi
 if [[ ! -x "${PIPELINE_ENTRY_POINT}" ]]; then
@@ -91,10 +168,6 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "Docker is not installed or is not on PATH." >&2
   exit 1
 fi
-if ! command -v flock >/dev/null 2>&1; then
-  echo "flock is required to prevent concurrent pipeline runs." >&2
-  exit 1
-fi
 if [[ ! -S "${DOCKER_SOCKET}" ]]; then
   echo "Docker socket not found: ${DOCKER_SOCKET}" >&2
   exit 1
@@ -104,9 +177,12 @@ if [[ ! -r "${DOCKER_SOCKET}" || ! -w "${DOCKER_SOCKET}" ]]; then
   exit 1
 fi
 
-mkdir -p -- "${OUTPUT_ROOT}"
+if ! mkdir -p -- "${OUTPUT_ROOT}"; then
+  echo "Could not create the output directory: ${OUTPUT_ROOT}" >&2
+  exit 1
+fi
 if [[ ! -w "${OUTPUT_ROOT}" ]]; then
-  echo "Output root is not writable: ${OUTPUT_ROOT}" >&2
+  echo "Output directory is not writable: ${OUTPUT_ROOT}" >&2
   exit 1
 fi
 
@@ -129,13 +205,6 @@ for GROUP_ID in "${HOST_GROUPS[@]}"; do
   fi
 done
 
-LOCK_FILE="${OUTPUT_ROOT}/.offline-adas-full-pipeline.lock"
-exec {LOCK_FD}>"${LOCK_FILE}"
-if ! flock --nonblock "${LOCK_FD}"; then
-  echo "Another offline ADAS pipeline is already running." >&2
-  exit 1
-fi
-
 RUNNING_PIPELINES=$(docker ps \
   --filter name=bevfusion_pipeline_ \
   --format '{{.Names}}')
@@ -151,12 +220,19 @@ if [[ -t 0 && -t 1 ]]; then
   TTY_OPTIONS=(-it)
 fi
 
+OUTPUT_MOUNT_OPTIONS=()
+if [[ "${OUTPUT_ROOT}" != "${PROJECT_ROOT}" && "${OUTPUT_ROOT}" != "${PROJECT_ROOT}/"* ]]; then
+  OUTPUT_MOUNT_OPTIONS=(--mount "type=bind,source=${OUTPUT_ROOT},target=${OUTPUT_ROOT}")
+fi
+
+echo "Config:     ${CONFIG_FILE}"
 echo "Input bag:  ${INPUT_BAG}"
 echo "Output bag: ${OUTPUT_BAG}"
 echo "ROS image:  ${ROS_IMAGE}"
 echo "GPU image:  ${BEVFUSION_IMAGE}"
 
-docker run --rm "${TTY_OPTIONS[@]}" --init \
+docker run --rm --name "${ORCHESTRATION_CONTAINER_NAME}" \
+  "${TTY_OPTIONS[@]}" --init \
   --network host \
   --user "$(id -u):$(id -g)" \
   "${GROUP_OPTIONS[@]}" \
@@ -165,7 +241,7 @@ docker run --rm "${TTY_OPTIONS[@]}" --init \
   --mount "type=bind,source=${DOCKER_SOCKET},target=${DOCKER_SOCKET}" \
   --mount "type=bind,source=${PROJECT_ROOT},target=${PROJECT_ROOT}" \
   --mount "type=bind,source=${INPUT_BAG},target=${INPUT_BAG},readonly" \
-  --mount "type=bind,source=${OUTPUT_ROOT},target=${OUTPUT_ROOT}" \
+  "${OUTPUT_MOUNT_OPTIONS[@]}" \
   --workdir "${PROJECT_ROOT}" \
   "${ROS_IMAGE}" \
   "${PIPELINE_ENTRY_POINT}" "${INPUT_BAG}" \
