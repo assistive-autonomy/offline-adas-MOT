@@ -12,7 +12,8 @@ Download the [NVIDIA BEVFusion model archive](https://nvidia.box.com/shared/stat
 [CUDA-BEVFusion instructions](https://github.com/NVIDIA-AI-IOT/Lidar_AI_Solution/tree/master/CUDA-BEVFusion)
 to build BEVFusion and generate the TensorRT plans on the GPU that will run
 the pipeline. Make the resulting Docker image available as
-`deepstream-triton-bevfusion:9.1`.
+`deepstream-triton-bevfusion:9.1` on a workstation or
+`deepstream-triton-bevfusion:9.1-a100` on EIDF.
 
 Copy the five generated runtime files into the repository:
 
@@ -26,57 +27,41 @@ cp "$MODEL_SOURCE/build/"{camera.backbone.plan,camera.vtransform.plan,fuser.plan
   "$MODEL_TARGET/build/"
 ```
 
-Build the ROS 2 workspace after cloning, moving, or renaming the repository:
+Configure the input bag and intermediate BEV output bag. The tracked
+`config/full_pipeline_docker.yaml` contains the EIDF defaults. On another
+machine, create the ignored local override and edit its two absolute paths:
 
 ```bash
-cd "$HOME/offline-adas-MOT"
-./scripts/build_ros_workspace.sh
+cp config/full_pipeline_docker.yaml config/full_pipeline_docker.local.yaml
 ```
-
-Run the complete pipeline from an absolute FastLIO bag path:
-
-```bash
-cd "$HOME/offline-adas-MOT/ds3d/deepstream-3d-lidar-sensor-fusion/ros2/bevfusion_full_pipeline"
-./run_full_pipeline.sh "/absolute/path/to/INPUT_BAG"
-```
-
-On EIDF, where ROS 2 Jazzy runs in the dedicated orchestration container, use
-the repository-level wrapper instead. First set the absolute input and output
-bag paths in `config/full_pipeline_docker.yaml`:
 
 ```yaml
 input_bag: "/absolute/path/to/INPUT_BAG"
-output_bag: "/mnt/data/bevfusion_data/output/INPUT_BAG_bev"
+output_bag: "/absolute/path/to/INPUT_BAG_bev"
 ```
 
-Then the pipeline can be started without command-line arguments:
+The local override takes precedence when present. `output_bag` is the
+intermediate BEV bag; the final bag is created beside it with `_tracked`
+appended, so do not include `_tracked` in the configured path.
+
+Run the complete pipeline from the repository root:
 
 ```bash
-cd "$HOME/workspaces/offline-adas-MOT"
+cd "/absolute/path/to/offline-adas-MOT"
 ./run_full_pipeline_docker.sh
 ```
 
-The wrapper requires host `python3` with PyYAML (`python3-yaml`). Both configured
-paths must be visible to the host Docker daemon at the same absolute paths; on
-EIDF, store bags under `/mnt/data`. The EIDF wrapper expects the GPU image tag
-`deepstream-triton-bevfusion:9.1-a100`.
-
-The Docker wrapper creates the configured output parent directory when needed.
-`output_bag` names the intermediate BEV-annotated bag; the final tracking bag
-is written beside it with `_tracked` appended. For example, an `output_bag` of
-`/mnt/data/bevfusion_data/output/slam_output_bev` produces the final bag
-`/mnt/data/bevfusion_data/output/slam_output_bev_tracked`.
-
-Both commands build the three ROS 2 packages in the repository-level
-`bevfusion_pipeline_ws`. The native command writes the final
-`INPUT_BAG_bev_tracked` bag and JSON files beside the input bag; the EIDF
-Docker wrapper writes them beside the configured `output_bag`.
+The wrapper requires host `python3` with PyYAML (`python3-yaml`) and builds the
+ROS 2 workspace automatically. On a workstation with ROS 2 Jazzy it uses host
+orchestration and `deepstream-triton-bevfusion:9.1`; otherwise it uses the EIDF
+ROS container and `deepstream-triton-bevfusion:9.1-a100`. GPU-specific images,
+TensorRT plans, models, build products, and the local YAML remain outside Git.
 
 To view a completed bag, open a new terminal and run:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source "$HOME/offline-adas-MOT/bevfusion_pipeline_ws/install/setup.bash"
+source "/absolute/path/to/offline-adas-MOT/bevfusion_pipeline_ws/install/setup.bash"
 
 ros2 launch bevfusion_full_pipeline view_tracking.launch.py \
   bag:="/absolute/path/to/INPUT_BAG_bev_tracked" \

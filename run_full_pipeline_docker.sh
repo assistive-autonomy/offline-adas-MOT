@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly ROS_IMAGE="offline-adas-ros-jazzy:local"
-readonly BEVFUSION_IMAGE="deepstream-triton-bevfusion:9.1-a100"
+readonly DEFAULT_ROS_IMAGE="offline-adas-ros-jazzy:local"
+readonly DEFAULT_PC_BEVFUSION_IMAGE="deepstream-triton-bevfusion:9.1"
+readonly DEFAULT_EIDF_BEVFUSION_IMAGE="deepstream-triton-bevfusion:9.1-a100"
 readonly DOCKER_SOCKET="/var/run/docker.sock"
 readonly ORCHESTRATION_CONTAINER_NAME="offline_adas_full_pipeline"
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly PROJECT_ROOT
-readonly CONFIG_FILE="${PIPELINE_CONFIG_FILE:-${PROJECT_ROOT}/config/full_pipeline_docker.yaml}"
+readonly SHARED_CONFIG_FILE="${PROJECT_ROOT}/config/full_pipeline_docker.yaml"
+readonly LOCAL_CONFIG_FILE="${PROJECT_ROOT}/config/full_pipeline_docker.local.yaml"
+if [[ -n "${PIPELINE_CONFIG_FILE:-}" ]]; then
+  CONFIG_FILE=${PIPELINE_CONFIG_FILE}
+elif [[ -f "${LOCAL_CONFIG_FILE}" ]]; then
+  CONFIG_FILE=${LOCAL_CONFIG_FILE}
+else
+  CONFIG_FILE=${SHARED_CONFIG_FILE}
+fi
+readonly CONFIG_FILE
 
 usage() {
   echo "Usage: $0" >&2
@@ -86,6 +96,43 @@ if [[ ${#CONFIG_VALUES[@]} -ne 2 ]]; then
 fi
 CONFIG_INPUT_BAG=${CONFIG_VALUES[0]}
 CONFIG_OUTPUT_BAG=${CONFIG_VALUES[1]}
+
+host_jazzy_available() {
+  [[ -f /opt/ros/jazzy/setup.bash ]] && bash -c '
+    set +u
+    source /opt/ros/jazzy/setup.bash >/dev/null 2>&1
+    command -v colcon >/dev/null 2>&1 && command -v ros2 >/dev/null 2>&1
+  '
+}
+
+REQUESTED_EXECUTION_MODE=${PIPELINE_EXECUTION_MODE:-auto}
+case "${REQUESTED_EXECUTION_MODE}" in
+  auto)
+    if host_jazzy_available; then
+      EXECUTION_MODE=native
+    else
+      EXECUTION_MODE=docker
+    fi
+    ;;
+  native|docker)
+    EXECUTION_MODE=${REQUESTED_EXECUTION_MODE}
+    ;;
+  *)
+    echo "PIPELINE_EXECUTION_MODE must be auto, native, or docker." >&2
+    exit 2
+    ;;
+esac
+readonly EXECUTION_MODE
+
+if [[ -n "${BEVFUSION_IMAGE:-}" ]]; then
+  SELECTED_BEVFUSION_IMAGE=${BEVFUSION_IMAGE}
+elif [[ "${EXECUTION_MODE}" == native ]]; then
+  SELECTED_BEVFUSION_IMAGE=${DEFAULT_PC_BEVFUSION_IMAGE}
+else
+  SELECTED_BEVFUSION_IMAGE=${DEFAULT_EIDF_BEVFUSION_IMAGE}
+fi
+readonly SELECTED_BEVFUSION_IMAGE
+readonly ROS_IMAGE="${OFFLINE_ADAS_ROS_IMAGE:-${DEFAULT_ROS_IMAGE}}"
 
 if [[ "${CONFIG_INPUT_BAG}" != /* ]]; then
   echo "Configured input_bag must be an absolute path: ${CONFIG_INPUT_BAG}" >&2
@@ -186,12 +233,61 @@ if [[ ! -w "${OUTPUT_ROOT}" ]]; then
   exit 1
 fi
 
-for IMAGE in "${ROS_IMAGE}" "${BEVFUSION_IMAGE}"; do
-  if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-    echo "Required Docker image is unavailable: ${IMAGE}" >&2
+if ! docker image inspect "${SELECTED_BEVFUSION_IMAGE}" >/dev/null 2>&1; then
+  echo "Required BEVFusion Docker image is unavailable: ${SELECTED_BEVFUSION_IMAGE}" >&2
+  exit 1
+fi
+if [[ "${EXECUTION_MODE}" == native ]]; then
+  if ! host_jazzy_available; then
+    echo "Native mode requires ROS 2 Jazzy, ros2, and colcon." >&2
     exit 1
   fi
-done
+else
+  if ! docker image inspect "${ROS_IMAGE}" >/dev/null 2>&1; then
+    echo "Required ROS orchestration image is unavailable: ${ROS_IMAGE}" >&2
+    exit 1
+  fi
+fi
+
+RUNNING_PIPELINES=$(docker ps \
+  --filter name=bevfusion_pipeline_ \
+  --format '{{.Names}}')
+if [[ -n "${RUNNING_PIPELINES}" ]]; then
+  echo "A managed Triton container is already running:" >&2
+  echo "${RUNNING_PIPELINES}" >&2
+  echo "Inspect it before starting another pipeline; it may be left from an interrupted run." >&2
+  exit 1
+fi
+
+case "${PIPELINE_VALIDATE_ONLY:-0}" in
+  0|1) ;;
+  *)
+    echo "PIPELINE_VALIDATE_ONLY must be 0 or 1." >&2
+    exit 2
+    ;;
+esac
+
+echo "Config:     ${CONFIG_FILE}"
+echo "Mode:       ${EXECUTION_MODE}"
+echo "Input bag:  ${INPUT_BAG}"
+echo "Output bag: ${OUTPUT_BAG}"
+echo "GPU image:  ${SELECTED_BEVFUSION_IMAGE}"
+if [[ "${EXECUTION_MODE}" == native ]]; then
+  echo "ROS runtime: host Jazzy"
+else
+  echo "ROS image:  ${ROS_IMAGE}"
+fi
+
+if [[ ${PIPELINE_VALIDATE_ONLY:-0} == 1 ]]; then
+  echo "Configuration validation passed."
+  exit 0
+fi
+
+if [[ "${EXECUTION_MODE}" == native ]]; then
+  exec "${PIPELINE_ENTRY_POINT}" "${INPUT_BAG}" \
+    --docker-image "${SELECTED_BEVFUSION_IMAGE}" \
+    --output-bag "${OUTPUT_BAG}"
+fi
 
 DOCKER_SOCKET_GID=$(stat -c '%g' "${DOCKER_SOCKET}")
 GROUP_OPTIONS=()
@@ -205,16 +301,6 @@ for GROUP_ID in "${HOST_GROUPS[@]}"; do
   fi
 done
 
-RUNNING_PIPELINES=$(docker ps \
-  --filter name=bevfusion_pipeline_ \
-  --format '{{.Names}}')
-if [[ -n "${RUNNING_PIPELINES}" ]]; then
-  echo "A managed Triton container is already running:" >&2
-  echo "${RUNNING_PIPELINES}" >&2
-  echo "Inspect it before starting another pipeline; it may be left from an interrupted run." >&2
-  exit 1
-fi
-
 TTY_OPTIONS=()
 if [[ -t 0 && -t 1 ]]; then
   TTY_OPTIONS=(-it)
@@ -224,12 +310,6 @@ OUTPUT_MOUNT_OPTIONS=()
 if [[ "${OUTPUT_ROOT}" != "${PROJECT_ROOT}" && "${OUTPUT_ROOT}" != "${PROJECT_ROOT}/"* ]]; then
   OUTPUT_MOUNT_OPTIONS=(--mount "type=bind,source=${OUTPUT_ROOT},target=${OUTPUT_ROOT}")
 fi
-
-echo "Config:     ${CONFIG_FILE}"
-echo "Input bag:  ${INPUT_BAG}"
-echo "Output bag: ${OUTPUT_BAG}"
-echo "ROS image:  ${ROS_IMAGE}"
-echo "GPU image:  ${BEVFUSION_IMAGE}"
 
 docker run --rm --name "${ORCHESTRATION_CONTAINER_NAME}" \
   "${TTY_OPTIONS[@]}" --init \
@@ -245,5 +325,5 @@ docker run --rm --name "${ORCHESTRATION_CONTAINER_NAME}" \
   --workdir "${PROJECT_ROOT}" \
   "${ROS_IMAGE}" \
   "${PIPELINE_ENTRY_POINT}" "${INPUT_BAG}" \
-    --docker-image "${BEVFUSION_IMAGE}" \
+    --docker-image "${SELECTED_BEVFUSION_IMAGE}" \
     --output-bag "${OUTPUT_BAG}"

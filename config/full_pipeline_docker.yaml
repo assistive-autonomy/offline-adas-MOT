@@ -4,4 +4,4 @@ input_bag: "/mnt/data/test_data/output/2026_07_24-13_54_12_haymarket_waverley01_
 
 # This is the intermediate BEV-annotated bag. The final tracking bag is
 # written beside it with the suffix "_tracked".
-output_bag: "/mnt/data/bevfusion_data/output/2026_07_24-13_54_12_haymarket_waverley01_fastlio_bev_tracked"
+output_bag: "/mnt/data/bevfusion_data/output/2026_07_24-13_54_12_haymarket_waverley01_fastlio_bev"

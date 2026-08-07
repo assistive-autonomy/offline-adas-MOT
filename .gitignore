@@ -39,6 +39,7 @@ metadata.yaml
 htmlcov/
 
 # Local environments and editor files
+/config/full_pipeline_docker.local.yaml
 .venv/
 venv/
 .env
