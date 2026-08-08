@@ -75,4 +75,9 @@ ros2 launch bevfusion_full_pipeline view_tracking.launch.py \
   right_lidar_stamp_offset_ms:=10.0
 ```
 
+The RViz launch deskews all four raw LiDAR displays point by point with the
+recorded FastLIO trajectory. This affects visualization only; the completed bag
+and its timestamps remain unchanged. `right_lidar_stamp_offset_ms` remains an
+accepted compatibility argument but is no longer applied to the deskewed cloud.
+
 Licensed under the [Apache License 2.0](LICENSE).

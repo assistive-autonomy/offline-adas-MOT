@@ -7,25 +7,25 @@
 
 /sensor/lidar/top/points:
   history: keep_last
-  depth: 1
+  depth: 4
   reliability: reliable
   durability: volatile
 
 /sensor/lidar/front/points:
   history: keep_last
-  depth: 1
+  depth: 4
   reliability: reliable
   durability: volatile
 
 /sensor/lidar/left/points:
   history: keep_last
-  depth: 1
+  depth: 4
   reliability: reliable
   durability: volatile
 
 /sensor/lidar/right/points:
   history: keep_last
-  depth: 1
+  depth: 4
   reliability: reliable
   durability: volatile
 
