@@ -35,6 +35,8 @@ setup(
             "bevfusion_full_pipeline.camera_mosaic:main",
             "filter_track_visualization = "
             "bevfusion_full_pipeline.track_visualization_filter:main",
+            "deskew_lidar_visualization = "
+            "bevfusion_full_pipeline.lidar_deskew_visualizer:main",
             "write_tracking_bag = "
             "bevfusion_full_pipeline.tracking_bag_writer:main",
         ],

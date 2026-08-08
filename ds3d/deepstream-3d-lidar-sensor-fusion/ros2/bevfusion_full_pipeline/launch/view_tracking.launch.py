@@ -205,9 +205,15 @@ def _launch_setup(context):
             {
                 "ego": ego,
                 "marker_delay_ms": marker_delay_ms,
-                "right_lidar_stamp_offset_ms": right_lidar_stamp_offset_ms,
             }
         ],
+        output="screen",
+    )
+    lidar_deskew = Node(
+        package="bevfusion_full_pipeline",
+        executable="deskew_lidar_visualization",
+        name="bevfusion_lidar_deskew_visualizer",
+        parameters=[{"bag": str(bag.resolve())}],
         output="screen",
     )
     rviz_node = Node(
@@ -230,6 +236,7 @@ def _launch_setup(context):
         [
             camera_mosaic,
             tracking_filter,
+            lidar_deskew,
             rviz_node,
             camera_rviz_node,
             TimerAction(
@@ -298,7 +305,8 @@ def generate_launch_description():
                 "right_lidar_stamp_offset_ms",
                 default_value="10.0",
                 description=(
-                    "Visualization-only right-LiDAR timestamp correction"
+                    "Deprecated compatibility option; per-point LiDAR deskewing "
+                    "supersedes this rigid timestamp correction"
                 ),
             ),
             OpaqueFunction(function=_launch_setup),

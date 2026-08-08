@@ -64,7 +64,7 @@ Visualization Manager:
         Filter size: 1
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /sensor/lidar/top/points
+        Value: /sensor/lidar/top/points_deskewed_rviz
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
@@ -98,7 +98,7 @@ Visualization Manager:
         Filter size: 1
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /sensor/lidar/front/points
+        Value: /sensor/lidar/front/points_deskewed_rviz
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
@@ -132,7 +132,7 @@ Visualization Manager:
         Filter size: 1
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /sensor/lidar/left/points
+        Value: /sensor/lidar/left/points_deskewed_rviz
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
@@ -166,7 +166,7 @@ Visualization Manager:
         Filter size: 1
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /sensor/lidar/right/points_rviz
+        Value: /sensor/lidar/right/points_deskewed_rviz
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
