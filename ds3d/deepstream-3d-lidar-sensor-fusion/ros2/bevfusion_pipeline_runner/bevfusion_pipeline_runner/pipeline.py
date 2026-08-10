@@ -18,6 +18,8 @@ from typing import Dict, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from . import filter_detection_overlaps as detection_overlap_filter
+
 
 TARGET_WORKSPACE = (
     "/opt/nvidia/deepstream/deepstream/sources/apps/sample_apps/"
@@ -785,6 +787,14 @@ def _tracker_sha256(script: Path) -> str:
     return digest.hexdigest()
 
 
+def _detection_filter_provenance() -> Dict[str, object]:
+    implementation = Path(detection_overlap_filter.__file__).resolve()
+    return {
+        **detection_overlap_filter.filter_definition(),
+        "implementation_sha256": _sha256(implementation),
+    }
+
+
 def completed_detections(paths: PipelinePaths) -> bool:
     """Return true only for detections exported from the current annotated bag."""
     if (
@@ -808,11 +818,34 @@ def completed_detections(paths: PipelinePaths) -> bool:
             return False
         if any(report.get(key) != value for key, value in expected.items()):
             return False
+        filter_report = report.get("pedestrian_vehicle_overlap_filter")
+        if not isinstance(filter_report, dict):
+            return False
+        expected_filter = _detection_filter_provenance()
+        if any(
+            filter_report.get(key) != value
+            for key, value in expected_filter.items()
+        ):
+            return False
         counts = validate_jsonl(paths.detections_json)
-        return counts == (
+        report_counts_match = counts == (
             report.get("frames"),
             report.get("detection_rectangles"),
         )
+        filter_counts_match = (
+            filter_report.get("frames") == counts[0]
+            and filter_report.get("output_detection_rectangles") == counts[1]
+            and type(filter_report.get("input_detection_rectangles")) is int
+            and type(filter_report.get("removed_pedestrians")) is int
+            and filter_report.get("input_detection_rectangles")
+            - filter_report.get("removed_pedestrians")
+            == counts[1]
+            and type(filter_report.get("frames_with_removals")) is int
+            and 0
+            <= filter_report.get("frames_with_removals")
+            <= counts[0]
+        )
+        return report_counts_match and filter_counts_match
     except (FileNotFoundError, ValueError):
         return False
 
@@ -1009,7 +1042,18 @@ def _export(paths: PipelinePaths, force: bool) -> Tuple[int, int]:
     if force or replace_existing:
         command.append("--force")
     _run(command)
+    filter_stats = detection_overlap_filter.filter_detection_file(
+        paths.detections_json
+    )
+    print(
+        "[3/6] Removed "
+        f"{filter_stats.removed_pedestrians} pedestrian detections overlapping "
+        f"vehicles in {filter_stats.frames_with_removals} frames",
+        flush=True,
+    )
     counts = validate_jsonl(paths.detections_json)
+    if counts != (filter_stats.frames, filter_stats.output_detections):
+        raise RuntimeError("overlap filter counts failed JSONL validation")
 
     annotation_report = paths.output_bag / "bevfusion_annotation_report.json"
     if not annotation_report.is_file():
@@ -1025,6 +1069,12 @@ def _export(paths: PipelinePaths, force: bool) -> Tuple[int, int]:
         "detections_sha256": _sha256(paths.detections_json),
         "frames": counts[0],
         "detection_rectangles": counts[1],
+        "pedestrian_vehicle_overlap_filter": {
+            **filter_stats.report(),
+            "implementation_sha256": _detection_filter_provenance()[
+                "implementation_sha256"
+            ],
+        },
     }
     report_staging = paths.detections_report.with_name(
         f".{paths.detections_report.name}.tmp-{os.getpid()}"

@@ -19,6 +19,7 @@ setup(
     license="Apache-2.0",
     entry_points={
         "console_scripts": [
+            "filter_detection_overlaps = bevfusion_pipeline_runner.filter_detection_overlaps:main",
             "run_pipeline = bevfusion_pipeline_runner.pipeline:main",
         ],
     },

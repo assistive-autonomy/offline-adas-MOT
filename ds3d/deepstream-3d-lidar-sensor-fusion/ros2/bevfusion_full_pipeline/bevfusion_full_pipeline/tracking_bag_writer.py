@@ -473,6 +473,69 @@ def _load_json(path: Path) -> dict[str, object]:
     return value
 
 
+def _filtered_detection_cuboids(
+    bag_record: Mapping[str, object],
+    filtered_record: Mapping[str, object],
+    cubes: Sequence[Marker],
+    frame_index: int,
+) -> Tuple[VerticalState, ...]:
+    """Map an exact ordered detection subset back to its original 3D cuboids."""
+    bag_header = {
+        key: value for key, value in bag_record.items() if key != "detections"
+    }
+    filtered_header = {
+        key: value for key, value in filtered_record.items() if key != "detections"
+    }
+    bag_detections = bag_record.get("detections")
+    filtered_detections = filtered_record.get("detections")
+    if (
+        bag_header != filtered_header
+        or not isinstance(bag_detections, list)
+        or not isinstance(filtered_detections, list)
+        or len(bag_detections) != len(cubes)
+    ):
+        raise ValueError(
+            f"detection JSONL does not describe bag frame {frame_index}"
+        )
+
+    source_by_id: Dict[object, Tuple[int, object]] = {}
+    for source_index, source_detection in enumerate(bag_detections):
+        if not isinstance(source_detection, dict):
+            raise ValueError(f"bag frame {frame_index} has a non-object detection")
+        object_id = source_detection.get("object_id")
+        if not isinstance(object_id, str) or object_id in source_by_id:
+            raise ValueError(
+                f"bag frame {frame_index} has invalid detection object IDs"
+            )
+        source_by_id[object_id] = (source_index, source_detection)
+
+    selected = []
+    previous_source_index = -1
+    for filtered_detection in filtered_detections:
+        if not isinstance(filtered_detection, dict):
+            raise ValueError(
+                f"filtered frame {frame_index} has a non-object detection"
+            )
+        object_id = filtered_detection.get("object_id")
+        match = source_by_id.get(object_id)
+        if match is None:
+            raise ValueError(
+                f"filtered frame {frame_index} contains unknown detection {object_id!r}"
+            )
+        source_index, source_detection = match
+        if (
+            source_index <= previous_source_index
+            or source_detection != filtered_detection
+        ):
+            raise ValueError(
+                "detection JSONL is not an exact order-preserving subset of "
+                f"bag frame {frame_index}"
+            )
+        selected.append(_vertical_state(cubes[source_index]))
+        previous_source_index = source_index
+    return tuple(selected)
+
+
 def _read_detection_frames(
     bag: Path,
     topic: str,
@@ -537,16 +600,22 @@ def _read_detection_frames(
             frame_index,
             static_speed_threshold,
         )
-        if frame_index >= len(expected_records) or record != expected_records[frame_index]:
+        if frame_index >= len(expected_records):
             raise ValueError(
                 f"detection JSONL does not exactly describe bag frame {frame_index}"
             )
+        selected_cuboids = _filtered_detection_cuboids(
+            record,
+            expected_records[frame_index],
+            cubes,
+            frame_index,
+        )
         frames.append(
             DetectionFrame(
                 record_ns=int(record_ns),
                 header_ns=header_ns,
                 frame_id=frame_id,
-                cuboids=tuple(_vertical_state(cube) for cube in cubes),
+                cuboids=selected_cuboids,
             )
         )
     if len(frames) != len(expected_records):
