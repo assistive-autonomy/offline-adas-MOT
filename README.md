@@ -57,6 +57,11 @@ orchestration and `deepstream-triton-bevfusion:9.1`; otherwise it uses the EIDF
 ROS container and `deepstream-triton-bevfusion:9.1-a100`. GPU-specific images,
 TensorRT plans, models, build products, and the local YAML remain outside Git.
 
+Before tracking, the pipeline removes a BEV self-detection whose top-view
+footprint contains the sensor origin, then applies the pedestrian/vehicle
+overlap filter. Final 3D tracks use one mean box size per track while retaining
+each frame's detector-backed Z position and road-plane tilt.
+
 To view a completed bag, open a new terminal and run:
 
 ```bash

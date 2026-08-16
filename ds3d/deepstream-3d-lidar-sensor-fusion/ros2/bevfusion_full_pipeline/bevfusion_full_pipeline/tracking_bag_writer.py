@@ -39,6 +39,10 @@ DETECTION_TOPIC = "/bevfusion/detections"
 TRACKING_TOPIC = "/bevfusion/tracks"
 MARKER_ARRAY_TYPE = "visualization_msgs/msg/MarkerArray"
 TRACK_ID_PATTERN = re.compile(r"track_(?P<number>[0-9]{6})")
+TRACKING_GEOMETRY_VERSION = 2
+TRACKING_GEOMETRY_ALGORITHM = (
+    "detector_up_vector_with_per_track_mean_dimensions"
+)
 CLASS_COLOURS = {
     "car": (255, 158, 0),
     "truck": (255, 99, 71),
@@ -71,7 +75,14 @@ BOX_EDGE_INDICES = (
 class VerticalState:
     center_z: float
     height: float
-    tilt_quaternion: Tuple[float, float, float, float]
+    up_vector: Tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class TrackDimensions:
+    length: float
+    width: float
+    height: float
 
 
 @dataclass(frozen=True)
@@ -94,15 +105,6 @@ def _stamp_ns(marker: Marker) -> int:
     return (
         int(marker.header.stamp.sec) * 1_000_000_000
         + int(marker.header.stamp.nanosec)
-    )
-
-
-def _rotation_z(angle: float) -> np.ndarray:
-    cosine = math.cos(angle)
-    sine = math.sin(angle)
-    return np.asarray(
-        ((cosine, -sine, 0.0), (sine, cosine, 0.0), (0.0, 0.0, 1.0)),
-        dtype=np.float64,
     )
 
 
@@ -183,11 +185,6 @@ def _matrix_to_quaternion(
     return tuple(float(value) for value in quaternion)
 
 
-def _tilt_only(rotation: np.ndarray) -> np.ndarray:
-    yaw = math.atan2(float(rotation[1, 0]), float(rotation[0, 0]))
-    return _rotation_z(-yaw) @ rotation
-
-
 def _vertical_state(cube: Marker) -> VerticalState:
     values = (
         cube.pose.position.z,
@@ -207,24 +204,30 @@ def _vertical_state(cube: Marker) -> VerticalState:
     rotation = _quaternion_to_matrix(
         (orientation.x, orientation.y, orientation.z, orientation.w)
     )
-    # The 2D exporter always makes the longer horizontal detector axis the
-    # rectangle's X/length axis. Apply the same canonicalization before
-    # separating planar yaw from the detector's roll/pitch.
-    if cube.scale.y > cube.scale.x:
-        rotation = rotation @ _rotation_z(math.pi / 2.0)
-    tilt = _tilt_only(rotation)
+    # A top-view rectangle has no directed front: yaw and yaw + pi describe
+    # exactly the same box.  Storing roll/pitch after removing a directed yaw
+    # therefore makes the recovered tilt depend on an arbitrary half-turn.
+    # The cuboid's local up vector is invariant to that ambiguity (and to the
+    # X/Y swap used by the 2D exporter), so retain the plane normal instead.
+    up = np.asarray(rotation[:, 2], dtype=np.float64)
+    norm = float(np.linalg.norm(up))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise ValueError(f"detection cube {cube.id} has an invalid up vector")
+    up /= norm
+    if up[2] < 0.0:
+        up *= -1.0
     return VerticalState(
         center_z=float(cube.pose.position.z),
         height=float(cube.scale.z),
-        tilt_quaternion=_matrix_to_quaternion(tilt),
+        up_vector=tuple(float(value) for value in up),
     )
 
 
-def _slerp(
-    first: Tuple[float, float, float, float],
-    second: Tuple[float, float, float, float],
+def _slerp_unit_vectors(
+    first: Tuple[float, float, float],
+    second: Tuple[float, float, float],
     fraction: float,
-) -> Tuple[float, float, float, float]:
+) -> Tuple[float, float, float]:
     left = np.asarray(first, dtype=np.float64)
     right = np.asarray(second, dtype=np.float64)
     left /= np.linalg.norm(left)
@@ -245,11 +248,51 @@ def _slerp(
             + math.sin(fraction * angle) / sine * right
         )
         result /= np.linalg.norm(result)
-    # Numerical SLERP of two tilt-only rotations can introduce a tiny yaw.
-    # Strip it so applying the tracked yaw below is exact.
-    return _matrix_to_quaternion(
-        _tilt_only(_quaternion_to_matrix(result))
+    if result[2] < 0.0:
+        result *= -1.0
+    return tuple(float(value) for value in result)
+
+
+def _rotation_from_planar_yaw_and_up(
+    yaw: float,
+    up_vector: Iterable[float],
+) -> np.ndarray:
+    """Build a box rotation without assigning direction to its 2D axis.
+
+    The requested yaw fixes the XY projection of the local length axis.  The
+    detector's up vector fixes the road/object plane.  Replacing ``yaw`` with
+    ``yaw + pi`` negates the first two local axes but leaves the same physical
+    cuboid and the same up vector, so tilt cannot reverse at a half-turn.
+    """
+    normal = np.asarray(tuple(up_vector), dtype=np.float64)
+    if normal.shape != (3,) or not np.isfinite(normal).all():
+        raise ValueError("cuboid up vector is invalid")
+    norm = float(np.linalg.norm(normal))
+    if norm <= 1e-12:
+        raise ValueError("cuboid up vector has zero length")
+    normal /= norm
+    if normal[2] < 0.0:
+        normal *= -1.0
+    if normal[2] <= 1e-6:
+        raise ValueError("cuboid up vector is too close to horizontal")
+
+    cosine = math.cos(yaw)
+    sine = math.sin(yaw)
+    length_axis = np.asarray(
+        (
+            cosine,
+            sine,
+            -(normal[0] * cosine + normal[1] * sine) / normal[2],
+        ),
+        dtype=np.float64,
     )
+    length_axis /= np.linalg.norm(length_axis)
+    width_axis = np.cross(normal, length_axis)
+    width_axis /= np.linalg.norm(width_axis)
+    rotation = np.column_stack((length_axis, width_axis, normal))
+    if not np.isfinite(rotation).all() or np.linalg.det(rotation) <= 0.0:
+        raise ValueError("could not reconstruct a right-handed cuboid rotation")
+    return rotation
 
 
 def _interpolate_vertical(
@@ -282,9 +325,9 @@ def _interpolate_vertical(
     return VerticalState(
         center_z=left.center_z + fraction * (right.center_z - left.center_z),
         height=left.height + fraction * (right.height - left.height),
-        tilt_quaternion=_slerp(
-            left.tilt_quaternion,
-            right.tilt_quaternion,
+        up_vector=_slerp_unit_vectors(
+            left.up_vector,
+            right.up_vector,
             fraction,
         ),
     )
@@ -349,10 +392,57 @@ def _colour(class_name: str) -> Tuple[float, float, float]:
     return red / 255.0, green / 255.0, blue / 255.0
 
 
+def _average_track_dimensions(
+    tracking_frames: Sequence[Mapping[str, object]],
+    vertical_by_frame: Sequence[Mapping[str, VerticalState]],
+) -> Dict[str, TrackDimensions]:
+    """Return the arithmetic mean of every emitted 3D box for each track."""
+    if len(tracking_frames) != len(vertical_by_frame):
+        raise ValueError("tracking and vertical-state frame counts differ")
+    samples: Dict[str, list[Tuple[float, float, float]]] = {}
+    for frame_index, (tracking_frame, vertical_by_track) in enumerate(
+        zip(tracking_frames, vertical_by_frame)
+    ):
+        tracked_objects = tracking_frame.get("objects")
+        if not isinstance(tracked_objects, list):
+            raise ValueError(f"tracking frame {frame_index} has no object array")
+        for tracked_object in tracked_objects:
+            if not isinstance(tracked_object, Mapping):
+                raise ValueError(
+                    f"tracking frame {frame_index} contains a non-object"
+                )
+            track_id = str(tracked_object.get("track_id"))
+            _track_number(track_id)
+            size = tracked_object.get("size")
+            if not isinstance(size, (list, tuple)) or len(size) != 2:
+                raise ValueError(f"{track_id} has an invalid size vector")
+            length, width = (float(value) for value in size)
+            vertical = vertical_by_track.get(track_id)
+            if vertical is None:
+                raise ValueError(
+                    f"tracking frame {frame_index} has no 3D state for {track_id}"
+                )
+            values = (length, width, float(vertical.height))
+            if not all(math.isfinite(value) and value > 0.0 for value in values):
+                raise ValueError(f"{track_id} has invalid 3D dimensions")
+            samples.setdefault(track_id, []).append(values)
+
+    dimensions = {}
+    for track_id, rows in samples.items():
+        count = len(rows)
+        dimensions[track_id] = TrackDimensions(
+            length=math.fsum(row[0] for row in rows) / count,
+            width=math.fsum(row[1] for row in rows) / count,
+            height=math.fsum(row[2] for row in rows) / count,
+        )
+    return dimensions
+
+
 def _make_tracking_message(
     frame: DetectionFrame,
     tracked_objects: Sequence[Mapping[str, object]],
     vertical_by_track: Mapping[str, VerticalState],
+    dimensions_by_track: Mapping[str, TrackDimensions],
 ) -> MarkerArray:
     result = MarkerArray()
     clear = Marker()
@@ -367,19 +457,27 @@ def _make_tracking_message(
         translation = tracked_object["translation"]
         size = tracked_object["size"]
         x, y = (float(value) for value in translation)
-        length, width = (float(value) for value in size)
+        source_length, source_width = (float(value) for value in size)
         yaw = float(tracked_object["yaw_rad"])
         speed = float(tracked_object["speed_mps"])
-        values = (x, y, length, width, yaw, speed)
+        values = (x, y, source_length, source_width, yaw, speed)
         if not all(math.isfinite(value) for value in values):
             raise ValueError(f"{track_id} contains non-finite tracking geometry")
-        if length <= 0.0 or width <= 0.0:
+        if source_length <= 0.0 or source_width <= 0.0:
             raise ValueError(f"{track_id} has non-positive dimensions")
         vertical = vertical_by_track[track_id]
-        if vertical.height <= 0.0:
-            raise ValueError(f"{track_id} has a non-positive interpolated height")
-        tilt = _quaternion_to_matrix(vertical.tilt_quaternion)
-        orientation = _matrix_to_quaternion(_rotation_z(yaw) @ _tilt_only(tilt))
+        dimensions = dimensions_by_track[track_id]
+        length = dimensions.length
+        width = dimensions.width
+        height = dimensions.height
+        if not all(
+            math.isfinite(value) and value > 0.0
+            for value in (length, width, height)
+        ):
+            raise ValueError(f"{track_id} has invalid averaged dimensions")
+        orientation = _matrix_to_quaternion(
+            _rotation_from_planar_yaw_and_up(yaw, vertical.up_vector)
+        )
         marker_id = (track_number - 1) * 3
         safe_class = re.sub(r"[^A-Za-z0-9_]+", "_", class_name)
         namespace = f"bevfusion_tracking/{safe_class}"
@@ -394,7 +492,7 @@ def _make_tracking_message(
         _set_pose(cube, x, y, vertical.center_z, orientation)
         cube.scale.x = length
         cube.scale.y = width
-        cube.scale.z = vertical.height
+        cube.scale.z = height
         cube.color.r = red
         cube.color.g = green
         cube.color.b = blue
@@ -413,7 +511,7 @@ def _make_tracking_message(
         wire.color.g = green
         wire.color.b = blue
         wire.color.a = 1.0
-        wire.points = _local_box_edges(length, width, vertical.height)
+        wire.points = _local_box_edges(length, width, height)
         result.markers.append(wire)
 
         label = Marker()
@@ -425,7 +523,7 @@ def _make_tracking_message(
         label.pose.position.x = x
         label.pose.position.y = y
         label.pose.position.z = (
-            vertical.center_z + vertical.height / 2.0 + 0.40
+            vertical.center_z + height / 2.0 + 0.40
         )
         label.pose.orientation.w = 1.0
         label.scale.z = 0.45
@@ -840,25 +938,38 @@ class TrackingBagWriter:
             self.detections_json,
         )
 
+        vertical_by_frame = []
+        for frame_index, tracking_frame in enumerate(tracking_frames):
+            tracked_objects = tracking_frame["objects"]
+            vertical_by_frame.append(
+                {
+                    str(tracked_object["track_id"]): _interpolate_vertical(
+                        samples_by_track[str(tracked_object["track_id"])],
+                        frame_index,
+                        frames,
+                    )
+                    for tracked_object in tracked_objects
+                }
+            )
+        dimensions_by_track = _average_track_dimensions(
+            tracking_frames,
+            vertical_by_frame,
+        )
+
         serialized_tracks = []
         track_payload_digest = hashlib.sha256()
         tracking_record_count = 0
-        for frame_index, (frame, tracking_frame) in enumerate(
-            zip(frames, tracking_frames)
+        for frame, tracking_frame, vertical_by_track in zip(
+            frames,
+            tracking_frames,
+            vertical_by_frame,
         ):
             tracked_objects = tracking_frame["objects"]
-            vertical_by_track = {
-                str(tracked_object["track_id"]): _interpolate_vertical(
-                    samples_by_track[str(tracked_object["track_id"])],
-                    frame_index,
-                    frames,
-                )
-                for tracked_object in tracked_objects
-            }
             message = _make_tracking_message(
                 frame,
                 tracked_objects,
                 vertical_by_track,
+                dimensions_by_track,
             )
             serialized = bytes(serialize_message(message))
             serialized_tracks.append(serialized)
@@ -896,6 +1007,11 @@ class TrackingBagWriter:
                 "associations_sha256": _sha256(self.associations_json),
                 "source_detection_topic": self.detection_topic,
                 "tracking_topic": self.tracking_topic,
+                "tracking_geometry": {
+                    "version": TRACKING_GEOMETRY_VERSION,
+                    "algorithm": TRACKING_GEOMETRY_ALGORITHM,
+                    "implementation_sha256": _sha256(Path(__file__).resolve()),
+                },
                 "frame_count": len(frames),
                 "track_count": tracking["metadata"]["number_of_tracks"],
                 "tracking_record_count": tracking_record_count,
@@ -911,16 +1027,25 @@ class TrackingBagWriter:
                     ),
                 },
                 "geometry_policy": {
-                    "xy_length_width_yaw": "Python tracker output",
-                    "direct_z_height_tilt": (
+                    "xy_center_yaw": "Python tracker output",
+                    "per_track_length_width": (
+                        "arithmetic mean of all emitted Python tracker rows"
+                    ),
+                    "per_track_height": (
+                        "arithmetic mean of all emitted direct/interpolated "
+                        "detector-backed heights"
+                    ),
+                    "direct_z_up_vector": (
                         "exact corresponding global 3D detector cuboid"
                     ),
-                    "gap_z_height": (
-                        "linear interpolation by detection Header.stamp; "
-                        "nearest direct value at one-sided ends"
+                    "gap_z_up_vector": (
+                        "linear center-Z interpolation and unit-vector SLERP "
+                        "by detection Header.stamp; nearest direct value at "
+                        "one-sided ends"
                     ),
-                    "gap_tilt": (
-                        "quaternion SLERP between nearest direct detector cuboids"
+                    "orientation": (
+                        "tracker planar yaw plus detector up vector; invariant "
+                        "to the equivalent yaw + pi rectangle representation"
                     ),
                 },
                 "copy": copy_stats,

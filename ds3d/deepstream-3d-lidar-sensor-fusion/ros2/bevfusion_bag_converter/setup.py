@@ -22,6 +22,7 @@ setup(
             "convert_bag = bevfusion_bag_converter.converter_node:main",
             "annotate_bag = bevfusion_bag_converter.annotator_node:main",
             "export_detections = bevfusion_bag_converter.detection_exporter_node:main",
+            "filter_ego_detection = bevfusion_bag_converter.filter_ego_detection:main",
         ],
     },
 )
