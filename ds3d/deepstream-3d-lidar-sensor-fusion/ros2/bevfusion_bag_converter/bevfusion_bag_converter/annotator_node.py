@@ -25,7 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -37,6 +37,8 @@ from rclpy.serialization import deserialize_message, serialize_message
 from rclpy.utilities import remove_ros_args
 from rosbag2_py import (
     ConverterOptions,
+    ReadOrder,
+    ReadOrderSortBy,
     SequentialReader,
     SequentialWriter,
     StorageFilter,
@@ -91,6 +93,8 @@ IMAGE_SHAPE = (900, 1600, 4)
 SCAN_OFFSET_LIMIT_NS = 200_000_000
 POSE_MATCH_TOLERANCE_NS = 1_000_000
 AZIMUTH_BIN_COUNT = 720
+SOURCE_READ_ORDER_FILE = "file"
+SOURCE_READ_ORDER_RECEIVED = "received_timestamp"
 BOX_CORNER_SIGNS = np.asarray(
     (
         (-1.0, -1.0, -1.0),
@@ -163,14 +167,27 @@ class CameraFrame:
     output_index: int
     source_ordinal: int
     source_header_ns: int
+    source_record_ns: Optional[int]
 
 
-def _open_reader(bag_file: Path, topics: Optional[Sequence[str]] = None) -> SequentialReader:
+def _open_reader(
+    bag_file: Path,
+    topics: Optional[Sequence[str]] = None,
+    source_read_order: str = SOURCE_READ_ORDER_RECEIVED,
+) -> SequentialReader:
     reader = SequentialReader()
     reader.open(
         StorageOptions(uri=str(bag_file), storage_id="mcap"),
         ConverterOptions(input_serialization_format="cdr", output_serialization_format="cdr"),
     )
+    if source_read_order == SOURCE_READ_ORDER_FILE:
+        order = ReadOrder(sort_by=ReadOrderSortBy.File, reverse=False)
+        if not reader.set_read_order(order):
+            raise RuntimeError(
+                "The MCAP storage plugin does not support deterministic file-order reading"
+            )
+    elif source_read_order != SOURCE_READ_ORDER_RECEIVED:
+        raise RuntimeError(f"Unsupported source read order: {source_read_order!r}")
     if topics is not None:
         reader.set_filter(StorageFilter(topics=list(topics)))
     return reader
@@ -552,11 +569,82 @@ class BevFusionBagAnnotator(Node):
         if not 1 <= self.options.camera_jpeg_quality <= 100:
             raise ValueError("--camera-jpeg-quality must be in [1,100]")
 
+    @staticmethod
+    def _source_read_order(report: Mapping[str, object]) -> str:
+        synchronization = report.get("synchronization", {})
+        if not isinstance(synchronization, Mapping):
+            raise RuntimeError("conversion_report.json synchronization must be an object")
+
+        reported_orders = {
+            str(value)
+            for value in (
+                report.get("source_read_order"),
+                synchronization.get("source_read_order"),
+            )
+            if value is not None
+        }
+        if len(reported_orders) > 1:
+            raise RuntimeError(
+                "conversion_report.json has conflicting source_read_order values"
+            )
+
+        reported_modes = {
+            str(value)
+            for value in (
+                report.get("selection_mode"),
+                synchronization.get("selection_mode"),
+            )
+            if value is not None
+        }
+        if len(reported_modes) > 1:
+            raise RuntimeError(
+                "conversion_report.json has conflicting selection_mode values"
+            )
+        selection_mode = next(iter(reported_modes), None)
+
+        if not reported_orders:
+            if selection_mode == "association_groups":
+                raise RuntimeError(
+                    "Association conversion report does not specify source_read_order=file"
+                )
+            return SOURCE_READ_ORDER_RECEIVED
+
+        source_read_order = next(iter(reported_orders))
+        if source_read_order not in {
+            SOURCE_READ_ORDER_FILE,
+            SOURCE_READ_ORDER_RECEIVED,
+        }:
+            raise RuntimeError(
+                f"Unsupported conversion source_read_order: {source_read_order!r}"
+            )
+        if (
+            selection_mode == "association_groups"
+            and source_read_order != SOURCE_READ_ORDER_FILE
+        ):
+            raise RuntimeError(
+                "Association conversion report must specify source_read_order=file"
+            )
+        return source_read_order
+
     def run(self) -> Path:
-        report = json.loads(self.report_file.read_text(encoding="utf-8"))
+        report_bytes = self.report_file.read_bytes()
+        conversion_report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+        report = json.loads(report_bytes.decode("utf-8"))
+        source_read_order = self._source_read_order(report)
         frames = report.get("synchronization", {}).get("frames", [])
         if not frames:
             raise RuntimeError("conversion_report.json contains no synchronized frames")
+        if source_read_order == SOURCE_READ_ORDER_FILE:
+            missing_reference_record_ns = [
+                int(frame.get("output_index", -1))
+                for frame in frames
+                if "reference_record_ns" not in frame
+            ]
+            if missing_reference_record_ns:
+                raise RuntimeError(
+                    "File-order conversion frames have no top-LiDAR receive timestamp: "
+                    f"{missing_reference_record_ns}"
+                )
         reported_input = Path(report.get("input_bag", "")).expanduser().resolve()
         if reported_input != self.bag_file:
             raise RuntimeError(
@@ -566,10 +654,14 @@ class BevFusionBagAnnotator(Node):
             frames = frames[: self.options.max_frames]
 
         camera_specs = self._camera_specs(report)
-        camera_frames = self._camera_frames(frames, camera_specs)
+        camera_frames = self._camera_frames(
+            frames,
+            camera_specs,
+            require_record_ns=source_read_order == SOURCE_READ_ORDER_FILE,
+        )
 
         self.get_logger().info("Reading top-scan timing and FastLIO TF from the source bag")
-        top_scans, map_poses, graph = self._read_alignment_inputs()
+        top_scans, map_poses, graph = self._read_alignment_inputs(source_read_order)
         frame_poses, unavailable = self._match_frame_poses(frames, top_scans, map_poses, graph)
         self.get_logger().info(
             f"Matched {len(frame_poses)}/{len(frames)} frames to exact scan-end map poses"
@@ -586,10 +678,15 @@ class BevFusionBagAnnotator(Node):
         pose_stamps = [item.header_ns for item in map_poses]
         body_from_top = graph.lookup("body", "lidar_top")
         bev_from_top = np.diag((-1.0, -1.0, 1.0, 1.0)).astype(np.float64)
-        top_messages = self._frame_top_messages(frames)
+        geometry_frames = [
+            frame for frame in frames if int(frame["output_index"]) in pose_by_index
+        ]
+        top_geometries = self._frame_top_geometries(
+            geometry_frames, source_read_order
+        )
         started = time.monotonic()
 
-        for position, (frame, top_message) in enumerate(zip(frames, top_messages)):
+        for position, frame in enumerate(frames):
             output_index = int(frame["output_index"])
             lidar_record = self._load_lidar_record(output_index)
             boxes = client.infer(
@@ -614,7 +711,7 @@ class BevFusionBagAnnotator(Node):
                 },
             }
             if pose is not None:
-                geometry = _top_geometry(top_message)
+                geometry = top_geometries[output_index]
                 box_transforms, timing = self._time_corrected_box_transforms(
                     accepted,
                     geometry,
@@ -666,12 +763,16 @@ class BevFusionBagAnnotator(Node):
                 camera_specs,
                 camera_frames,
                 boxes_by_output_index,
+                source_read_order,
             )
             annotation_report = {
-                "schema_version": 4,
+                "schema_version": 5,
                 "status": "complete",
                 "source_bag": str(self.bag_file),
                 "converted_dataset": str(self.dataset_root),
+                "conversion_report": str(self.report_file),
+                "conversion_report_sha256": conversion_report_sha256,
+                "source_read_order": source_read_order,
                 "output_bag": str(self.output_bag),
                 "model": "bevfusion",
                 "triton_url": self.options.triton_url,
@@ -782,8 +883,14 @@ class BevFusionBagAnnotator(Node):
         )
         return self.output_bag
 
-    def _read_alignment_inputs(self) -> Tuple[List[TopScan], List[MapPose], TransformGraph]:
-        reader = _open_reader(self.bag_file, (TOPIC_TOP, TOPIC_TF, TOPIC_TF_STATIC))
+    def _read_alignment_inputs(
+        self, source_read_order: str
+    ) -> Tuple[List[TopScan], List[MapPose], TransformGraph]:
+        reader = _open_reader(
+            self.bag_file,
+            (TOPIC_TOP, TOPIC_TF, TOPIC_TF_STATIC),
+            source_read_order,
+        )
         top_scans: List[TopScan] = []
         map_poses: List[MapPose] = []
         graph = TransformGraph()
@@ -824,31 +931,61 @@ class BevFusionBagAnnotator(Node):
         graph.lookup("body", "lidar_top")
         return top_scans, map_poses, graph
 
-    def _frame_top_messages(
-        self, frames: Sequence[Mapping[str, object]]
-    ) -> Iterator[PointCloud2]:
-        """Yield the raw reference scan for each converted frame in order."""
-        reader = _open_reader(self.bag_file, (TOPIC_TOP,))
-        ordinal = 0
+    def _frame_top_geometries(
+        self,
+        frames: Sequence[Mapping[str, object]],
+        source_read_order: str,
+    ) -> Dict[int, TopGeometry]:
+        """Load selected top scans in source order without assuming ordinal monotonicity."""
+        requested: Dict[int, Tuple[int, int]] = {}
+        output_indices = set()
         for frame in frames:
-            target = int(frame["reference_ordinal"])
-            while reader.has_next():
-                topic, serialized, _record_ns = reader.read_next()
-                if topic != TOPIC_TOP:
-                    continue
-                current = ordinal
-                ordinal += 1
-                if current < target:
-                    continue
-                if current > target:
-                    raise RuntimeError(f"Top-LiDAR ordinal {target} was skipped while reading")
+            output_index = int(frame["output_index"])
+            ordinal = int(frame["reference_ordinal"])
+            header_ns = int(frame["reference_header_ns"])
+            if ordinal < 0:
+                raise RuntimeError(f"Conversion report has invalid top-LiDAR ordinal {ordinal}")
+            if output_index in output_indices:
+                raise RuntimeError(
+                    f"Conversion report reuses output frame index {output_index}"
+                )
+            output_indices.add(output_index)
+            if ordinal in requested:
+                raise RuntimeError(
+                    f"Conversion report references top-LiDAR ordinal {ordinal} more than once"
+                )
+            requested[ordinal] = (output_index, header_ns)
+
+        if not requested:
+            return {}
+
+        reader = _open_reader(self.bag_file, (TOPIC_TOP,), source_read_order)
+        geometries: Dict[int, TopGeometry] = {}
+        ordinal = 0
+        while reader.has_next():
+            topic, serialized, _record_ns = reader.read_next()
+            if topic != TOPIC_TOP:
+                continue
+            selected = requested.get(ordinal)
+            if selected is not None:
+                output_index, expected_header_ns = selected
                 message = deserialize_message(serialized, PointCloud2)
-                if _stamp_ns(message) != int(frame["reference_header_ns"]):
-                    raise RuntimeError(f"Top-LiDAR Header.stamp mismatch at ordinal {target}")
-                yield message
-                break
-            else:
-                raise RuntimeError(f"Could not read top-LiDAR ordinal {target}")
+                if _stamp_ns(message) != expected_header_ns:
+                    raise RuntimeError(
+                        f"Top-LiDAR Header.stamp mismatch at ordinal {ordinal}"
+                    )
+                geometries[output_index] = _top_geometry(message)
+            ordinal += 1
+
+        if len(geometries) != len(requested):
+            missing = sorted(
+                ordinal for ordinal, (output_index, _header_ns) in requested.items()
+                if output_index not in geometries
+            )
+            raise RuntimeError(
+                f"Could not read requested top-LiDAR ordinals: {missing}"
+            )
+        return geometries
 
     def _match_frame_poses(
         self,
@@ -870,6 +1007,13 @@ class BevFusionBagAnnotator(Node):
             scan = top_scans[ordinal]
             if scan.header_ns != int(frame["reference_header_ns"]):
                 raise RuntimeError(f"Top-LiDAR Header.stamp mismatch at ordinal {ordinal}")
+            if (
+                "reference_record_ns" in frame
+                and scan.record_ns != int(frame["reference_record_ns"])
+            ):
+                raise RuntimeError(
+                    f"Top-LiDAR receive timestamp mismatch at ordinal {ordinal}"
+                )
             insertion = bisect.bisect_left(pose_stamps, scan.scan_end_ns)
             candidates = [index for index in (insertion - 1, insertion) if 0 <= index < len(map_poses)]
             pose = min((map_poses[index] for index in candidates), key=lambda item: abs(item.header_ns - scan.scan_end_ns))
@@ -1066,31 +1210,79 @@ class BevFusionBagAnnotator(Node):
     def _camera_frames(
         frames: Sequence[Mapping[str, object]],
         camera_specs: Sequence[CameraSpec],
-    ) -> Dict[Tuple[str, int], CameraFrame]:
-        result: Dict[Tuple[str, int], CameraFrame] = {}
+        require_record_ns: bool = False,
+    ) -> Dict[Tuple[str, int], List[CameraFrame]]:
+        result: Dict[Tuple[str, int], List[CameraFrame]] = {}
         for frame in frames:
             source_ordinals = frame.get("source_ordinals", {})
             source_headers = frame.get("source_header_ns", {})
+            if not isinstance(source_ordinals, Mapping) or not isinstance(
+                source_headers, Mapping
+            ):
+                raise RuntimeError(
+                    "Synchronized frame source ordinal/header metadata must be objects"
+                )
+
+            record_maps = []
+            for field in (
+                "source_record_ns",
+                "source_receive_ns",
+                "source_recv_timestamp_ns",
+                "source_receive_timestamp_ns",
+            ):
+                value = frame.get(field)
+                if value is not None:
+                    if not isinstance(value, Mapping):
+                        raise RuntimeError(
+                            f"Synchronized frame {field} metadata must be an object"
+                        )
+                    record_maps.append((field, value))
+
             for spec in camera_specs:
                 if spec.source_topic not in source_ordinals or spec.source_topic not in source_headers:
                     raise RuntimeError(
                         f"Synchronized frame has no source image metadata for {spec.slot}"
                     )
                 source_ordinal = int(source_ordinals[spec.source_topic])
-                key = (spec.source_topic, source_ordinal)
-                if key in result:
+                source_header_ns = int(source_headers[spec.source_topic])
+                record_values = {
+                    int(record_map[spec.source_topic])
+                    for _field, record_map in record_maps
+                    if spec.source_topic in record_map
+                }
+                if len(record_values) > 1:
                     raise RuntimeError(
-                        f"Camera source {spec.source_topic} ordinal {source_ordinal} is reused"
+                        f"Synchronized frame has conflicting receive timestamps for {spec.slot}"
                     )
-                result[key] = CameraFrame(
-                    output_index=int(frame["output_index"]),
-                    source_ordinal=source_ordinal,
-                    source_header_ns=int(source_headers[spec.source_topic]),
+                source_record_ns = next(iter(record_values), None)
+                if require_record_ns and source_record_ns is None:
+                    raise RuntimeError(
+                        f"File-order frame has no source receive timestamp for {spec.slot}"
+                    )
+                key = (spec.source_topic, source_ordinal)
+                existing = result.get(key, [])
+                if existing and any(
+                    item.source_header_ns != source_header_ns
+                    or item.source_record_ns != source_record_ns
+                    for item in existing
+                ):
+                    raise RuntimeError(
+                        f"Reused camera source {spec.source_topic} ordinal {source_ordinal} "
+                        "has inconsistent source timestamps"
+                    )
+                result.setdefault(key, []).append(
+                    CameraFrame(
+                        output_index=int(frame["output_index"]),
+                        source_ordinal=source_ordinal,
+                        source_header_ns=source_header_ns,
+                        source_record_ns=source_record_ns,
+                    )
                 )
         expected = len(frames) * len(camera_specs)
-        if len(result) != expected:
+        prepared = sum(len(items) for items in result.values())
+        if prepared != expected:
             raise RuntimeError(
-                f"Prepared {len(result)} camera frames but expected {expected}"
+                f"Prepared {prepared} camera frames but expected {expected}"
             )
         return result
 
@@ -1399,10 +1591,13 @@ class BevFusionBagAnnotator(Node):
         model_markers_by_ordinal: Mapping[int, bytes],
         pose_by_ordinal: Mapping[int, FramePose],
         camera_specs: Sequence[CameraSpec],
-        camera_frames: Mapping[Tuple[str, int], CameraFrame],
+        camera_frames: Mapping[Tuple[str, int], Sequence[CameraFrame]],
         boxes_by_output_index: Mapping[int, np.ndarray],
+        source_read_order: str,
     ) -> Dict[str, object]:
-        reader = _open_reader(self.bag_file)
+        reader = _open_reader(
+            self.bag_file, source_read_order=source_read_order
+        )
         topics = list(reader.get_all_topics_and_types())
         generated_topics = {
             self.options.marker_topic,
@@ -1505,14 +1700,10 @@ class BevFusionBagAnnotator(Node):
             if camera_spec is not None:
                 source_ordinal = source_camera_ordinals[topic]
                 source_camera_ordinals[topic] = source_ordinal + 1
-                camera_frame = camera_frames.get((topic, source_ordinal))
-                if camera_frame is not None:
+                camera_consumers = camera_frames.get((topic, source_ordinal), ())
+                if camera_consumers:
                     source_image = deserialize_message(serialized, CompressedImage)
                     source_header_ns = _stamp_ns(source_image)
-                    if source_header_ns != camera_frame.source_header_ns:
-                        raise RuntimeError(
-                            f"Camera Header.stamp mismatch on {topic} ordinal {source_ordinal}"
-                        )
                     if _normalise_frame(source_image.header.frame_id) != _normalise_frame(
                         camera_spec.optical_frame
                     ):
@@ -1520,41 +1711,65 @@ class BevFusionBagAnnotator(Node):
                             f"Camera frame mismatch on {topic} ordinal {source_ordinal}: "
                             f"{source_image.header.frame_id} != {camera_spec.optical_frame}"
                         )
-                    boxes = boxes_by_output_index.get(camera_frame.output_index)
-                    if boxes is None:
-                        raise RuntimeError(
-                            f"No inference output for converted frame {camera_frame.output_index}"
+                    for camera_frame in camera_consumers:
+                        if source_header_ns != camera_frame.source_header_ns:
+                            raise RuntimeError(
+                                f"Camera Header.stamp mismatch on {topic} ordinal "
+                                f"{source_ordinal} for converted frame "
+                                f"{camera_frame.output_index}"
+                            )
+                        if (
+                            camera_frame.source_record_ns is not None
+                            and int(record_ns) != camera_frame.source_record_ns
+                        ):
+                            raise RuntimeError(
+                                f"Camera receive timestamp mismatch on {topic} ordinal "
+                                f"{source_ordinal} for converted frame "
+                                f"{camera_frame.output_index}"
+                            )
+                        boxes = boxes_by_output_index.get(camera_frame.output_index)
+                        if boxes is None:
+                            raise RuntimeError(
+                                f"No inference output for converted frame "
+                                f"{camera_frame.output_index}"
+                            )
+                        image = self._load_model_image_bgr(
+                            camera_frame.output_index, camera_spec.slot
                         )
-                    image = self._load_model_image_bgr(
-                        camera_frame.output_index, camera_spec.slot
-                    )
-                    projected_count = self._draw_camera_detections(
-                        image, boxes, camera_spec.lidar2image
-                    )
-                    encoded_ok, encoded = cv2.imencode(
-                        ".jpg",
-                        image,
-                        [cv2.IMWRITE_JPEG_QUALITY, self.options.camera_jpeg_quality],
-                    )
-                    if not encoded_ok:
-                        raise RuntimeError(
-                            f"Could not encode camera detections for {camera_spec.slot} "
-                            f"frame {camera_frame.output_index}"
+                        projected_count = self._draw_camera_detections(
+                            image, boxes, camera_spec.lidar2image
                         )
-                    output_image = CompressedImage()
-                    output_image.header.stamp.sec = int(source_image.header.stamp.sec)
-                    output_image.header.stamp.nanosec = int(source_image.header.stamp.nanosec)
-                    output_image.header.frame_id = source_image.header.frame_id
-                    output_image.format = "bgr8; jpeg compressed bgr8"
-                    output_image.data = encoded.tobytes()
-                    writer.write(
-                        camera_spec.output_topic,
-                        serialize_message(output_image),
-                        int(record_ns),
-                    )
-                    camera_detection_count += 1
-                    camera_detection_counts[camera_spec.output_topic] += 1
-                    camera_projected_box_counts[camera_spec.output_topic] += projected_count
+                        encoded_ok, encoded = cv2.imencode(
+                            ".jpg",
+                            image,
+                            [
+                                cv2.IMWRITE_JPEG_QUALITY,
+                                self.options.camera_jpeg_quality,
+                            ],
+                        )
+                        if not encoded_ok:
+                            raise RuntimeError(
+                                f"Could not encode camera detections for "
+                                f"{camera_spec.slot} frame {camera_frame.output_index}"
+                            )
+                        output_image = CompressedImage()
+                        output_image.header.stamp.sec = int(source_image.header.stamp.sec)
+                        output_image.header.stamp.nanosec = int(
+                            source_image.header.stamp.nanosec
+                        )
+                        output_image.header.frame_id = source_image.header.frame_id
+                        output_image.format = "bgr8; jpeg compressed bgr8"
+                        output_image.data = encoded.tobytes()
+                        writer.write(
+                            camera_spec.output_topic,
+                            serialize_message(output_image),
+                            int(record_ns),
+                        )
+                        camera_detection_count += 1
+                        camera_detection_counts[camera_spec.output_topic] += 1
+                        camera_projected_box_counts[
+                            camera_spec.output_topic
+                        ] += projected_count
             if topic == TOPIC_TOP:
                 marker = markers_by_ordinal.get(top_ordinal)
                 if marker is not None:
@@ -1592,12 +1807,16 @@ class BevFusionBagAnnotator(Node):
                 f"Wrote {model_point_count} model point messages but expected "
                 f"{len(pose_by_ordinal)}"
             )
-        if camera_detection_count != len(camera_frames):
+        expected_camera_detections = sum(
+            len(consumers) for consumers in camera_frames.values()
+        )
+        if camera_detection_count != expected_camera_detections:
             raise RuntimeError(
                 f"Wrote {camera_detection_count} camera detection images but expected "
-                f"{len(camera_frames)}"
+                f"{expected_camera_detections}"
             )
         return {
+            "source_read_order": source_read_order,
             "source_messages": source_count,
             "detection_messages": marker_count,
             "model_detection_messages": model_marker_count,

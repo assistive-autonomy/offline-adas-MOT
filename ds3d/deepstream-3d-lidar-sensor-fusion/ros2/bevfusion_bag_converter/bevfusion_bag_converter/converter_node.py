@@ -27,7 +27,14 @@ import rclpy
 from rclpy.node import Node
 from rclpy.serialization import deserialize_message
 from rclpy.utilities import remove_ros_args
-from rosbag2_py import ConverterOptions, SequentialReader, StorageFilter, StorageOptions
+from rosbag2_py import (
+    ConverterOptions,
+    ReadOrder,
+    ReadOrderSortBy,
+    SequentialReader,
+    StorageFilter,
+    StorageOptions,
+)
 from sensor_msgs.msg import CameraInfo, CompressedImage, PointCloud2
 from tf2_msgs.msg import TFMessage
 
@@ -180,6 +187,38 @@ class StampedMessage:
     message: object
 
 
+@dataclass(frozen=True)
+class AssociationSourceSelection:
+    name: str
+    topic: str
+    message_type: str
+    header_ns: int
+    timestamp_offset_ms: int
+    delta_from_reference_ns: int
+    residual_ns: int
+    source_record_index: int
+    source_topic_index: int
+    source_recv_timestamp_ns: int
+    source_send_timestamp_ns: int
+
+
+@dataclass
+class AssociationFrameSelection:
+    group_id: int
+    group_header_ns: int
+    group_frame_id: str
+    association_record_recv_ns: int
+    sources: Dict[str, AssociationSourceSelection]
+    association_physical_record_index: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ResolvedAssociationMessage:
+    stamped: StampedMessage
+    source_record_index: int
+    source_physical_record_index: int
+
+
 @dataclass
 class Calibration:
     camera_intrinsics: np.ndarray
@@ -198,6 +237,25 @@ def _open_reader(bag_file: Path, topics: Iterable[str]) -> SequentialReader:
         ConverterOptions(input_serialization_format="cdr", output_serialization_format="cdr"),
     )
     reader.set_filter(StorageFilter(topics=list(topics)))
+    return reader
+
+
+def _open_file_order_reader(
+    bag_file: Path, topics: Optional[Iterable[str]] = None
+) -> SequentialReader:
+    """Open an MCAP reader whose iteration follows physical storage order."""
+
+    reader = SequentialReader()
+    reader.open(
+        StorageOptions(uri=str(bag_file), storage_id="mcap"),
+        ConverterOptions(input_serialization_format="cdr", output_serialization_format="cdr"),
+    )
+    if not reader.set_read_order(ReadOrder(ReadOrderSortBy.File, False)):
+        raise RuntimeError(
+            "The MCAP storage plugin does not support deterministic physical file-order reading"
+        )
+    if topics is not None:
+        reader.set_filter(StorageFilter(topics=list(topics)))
     return reader
 
 
@@ -254,6 +312,12 @@ class BevFusionBagConverter(Node):
             raise ValueError("--max-frames cannot be negative")
         if self.options.min_radius < 0:
             raise ValueError("--min-radius cannot be negative")
+        if getattr(self.options, "use_sensor_associations", False):
+            association_topic = getattr(self.options, "association_topic", "")
+            if not association_topic or not association_topic.startswith("/"):
+                raise ValueError(
+                    "--association-topic must be a nonempty absolute ROS topic name"
+                )
 
         output = self.sample_root / "data" / self.dataset
         if output.exists():
@@ -277,10 +341,16 @@ class BevFusionBagConverter(Node):
                 (staging / slot).mkdir()
             (staging / "LIDAR_TOP").mkdir()
 
-            self.get_logger().info(
-                "Converting synchronized frames (reference: top LiDAR Header.stamp)"
-            )
-            conversion = self._convert_stream(staging, calibration)
+            if getattr(self.options, "use_sensor_associations", False):
+                self.get_logger().info(
+                    "Converting AssociationGroup-selected frames in physical MCAP order"
+                )
+                conversion = self._convert_association_stream(staging, calibration)
+            else:
+                self.get_logger().info(
+                    "Converting synchronized frames (reference: top LiDAR Header.stamp)"
+                )
+                conversion = self._convert_stream(staging, calibration)
             frame_count = len(conversion["frames"])
             if frame_count == 0:
                 raise RuntimeError("No synchronized frames were found")
@@ -305,7 +375,10 @@ class BevFusionBagConverter(Node):
         camera_infos: Dict[str, CameraInfo] = {}
         graph = TransformGraph()
         topics = set(slot_by_info_topic) | {"/tf_static"}
-        reader = _open_reader(self.bag_file, topics)
+        if getattr(self.options, "use_sensor_associations", False):
+            reader = _open_file_order_reader(self.bag_file, topics)
+        else:
+            reader = _open_reader(self.bag_file, topics)
 
         while reader.has_next():
             topic, serialised, _record_ns = reader.read_next()
@@ -460,6 +533,686 @@ class BevFusionBagConverter(Node):
                 calibration.lidar2image[0, index], expected_projection, atol=2e-3
             ):
                 raise RuntimeError(f"Camera {index} lidar2image is inconsistent")
+
+    @staticmethod
+    def _reader_topic_types(reader: SequentialReader) -> Dict[str, str]:
+        topic_types: Dict[str, str] = {}
+        for metadata in reader.get_all_topics_and_types():
+            existing = topic_types.get(metadata.name)
+            if existing is not None and existing != metadata.type:
+                raise RuntimeError(
+                    f"Input bag declares conflicting types for {metadata.name}: "
+                    f"{existing!r} and {metadata.type!r}"
+                )
+            topic_types[metadata.name] = metadata.type
+        return topic_types
+
+    @staticmethod
+    def _association_entry_selection(
+        entry, reference_header_ns: int
+    ) -> AssociationSourceSelection:
+        topic = str(entry.topic)
+        if not topic:
+            raise RuntimeError("AssociationGroup contains an entry with an empty topic")
+        header_ns = int(entry.stamp.sec) * 1_000_000_000 + int(entry.stamp.nanosec)
+        timestamp_offset_ms = int(entry.timestamp_offset_ms)
+        delta_from_reference_ns = int(entry.delta_from_reference_ns)
+        residual_ns = int(entry.residual_ns)
+        expected_delta_ns = header_ns - reference_header_ns
+        expected_residual_ns = (
+            expected_delta_ns - timestamp_offset_ms * 1_000_000
+        )
+        if delta_from_reference_ns != expected_delta_ns:
+            raise RuntimeError(
+                f"Association entry {topic} has delta_from_reference_ns="
+                f"{delta_from_reference_ns}, expected {expected_delta_ns}"
+            )
+        if residual_ns != expected_residual_ns:
+            raise RuntimeError(
+                f"Association entry {topic} has residual_ns={residual_ns}, "
+                f"expected {expected_residual_ns}"
+            )
+        return AssociationSourceSelection(
+            name=str(entry.name),
+            topic=topic,
+            message_type=str(entry.message_type),
+            header_ns=header_ns,
+            timestamp_offset_ms=timestamp_offset_ms,
+            delta_from_reference_ns=delta_from_reference_ns,
+            residual_ns=residual_ns,
+            source_record_index=int(entry.source_record_index),
+            source_topic_index=int(entry.source_topic_index),
+            source_recv_timestamp_ns=int(entry.source_recv_timestamp_ns),
+            source_send_timestamp_ns=int(entry.source_send_timestamp_ns),
+        )
+
+    def _read_association_groups(
+        self,
+    ) -> Tuple[List[AssociationFrameSelection], object, int]:
+        association_topic = self.options.association_topic
+        reference_topic = LIDAR_TOPICS[0]
+        reader = _open_file_order_reader(self.bag_file)
+        topic_types = self._reader_topic_types(reader)
+        expected_association_type = (
+            "multi_lidar_cam_association/msg/AssociationGroup"
+        )
+        actual_association_type = topic_types.get(association_topic)
+        if actual_association_type is None:
+            raise RuntimeError(
+                f"Association topic is absent from the input bag: {association_topic}"
+            )
+        if actual_association_type != expected_association_type:
+            raise RuntimeError(
+                f"Association topic {association_topic} has type "
+                f"{actual_association_type!r}, expected {expected_association_type!r}"
+            )
+
+        required_types = {
+            topic: "sensor_msgs/msg/PointCloud2" for topic in LIDAR_TOPICS
+        }
+        required_types.update(
+            {
+                topic: "sensor_msgs/msg/CompressedImage"
+                for topic in self.camera_topics.values()
+            }
+        )
+        if len(required_types) != len(LIDAR_TOPICS) + len(CAMERA_SLOTS):
+            raise RuntimeError("Configured BEVFusion sensor topics are not unique")
+        for topic, expected_type in required_types.items():
+            actual_type = topic_types.get(topic)
+            if actual_type is None:
+                raise RuntimeError(
+                    f"Required association-selected sensor topic is absent: {topic}"
+                )
+            if actual_type != expected_type:
+                raise RuntimeError(
+                    f"Required sensor topic {topic} has type {actual_type!r}, "
+                    f"expected {expected_type!r}"
+                )
+
+        try:
+            from multi_lidar_cam_association.msg import AssociationGroup
+        except Exception as error:
+            raise RuntimeError(
+                "Association mode requires the built multi_lidar_cam_association "
+                "message package"
+            ) from error
+
+        reader.set_filter(
+            StorageFilter(topics=[association_topic, reference_topic])
+        )
+
+        groups_by_id: Dict[int, AssociationFrameSelection] = {}
+        reference_record_indices = set()
+        reference_topic_indices = set()
+        top_record_count = 0
+        association_record_ordinal = 0
+        while reader.has_next():
+            topic, serialised, record_ns = reader.read_next()
+            if topic == reference_topic:
+                top_record_count += 1
+                continue
+            if topic != association_topic:
+                continue
+            try:
+                group = deserialize_message(serialised, AssociationGroup)
+            except Exception as error:
+                raise RuntimeError(
+                    f"Could not deserialize AssociationGroup record "
+                    f"{association_record_ordinal}"
+                ) from error
+            association_record_ordinal += 1
+
+            group_id = int(group.id)
+            if group_id in groups_by_id:
+                raise RuntimeError(f"Duplicate AssociationGroup id: {group_id}")
+            group_header_ns = _stamp_ns(group)
+            reference = self._association_entry_selection(
+                group.reference_lidar, group_header_ns
+            )
+            if reference.topic != reference_topic:
+                raise RuntimeError(
+                    f"AssociationGroup {group_id} reference topic is "
+                    f"{reference.topic!r}, expected {reference_topic!r}"
+                )
+            if reference.message_type != "PointCloud2":
+                raise RuntimeError(
+                    f"AssociationGroup {group_id} reference has message type "
+                    f"{reference.message_type!r}, expected 'PointCloud2'"
+                )
+            if (
+                reference.timestamp_offset_ms != 0
+                or reference.delta_from_reference_ns != 0
+                or reference.residual_ns != 0
+            ):
+                raise RuntimeError(
+                    f"AssociationGroup {group_id} top-LiDAR reference has a "
+                    "nonzero offset, delta, or residual"
+                )
+            if int(record_ns) != reference.source_recv_timestamp_ns:
+                raise RuntimeError(
+                    f"AssociationGroup {group_id} receive timestamp {int(record_ns)} "
+                    "differs from its top-LiDAR reference receive timestamp "
+                    f"{reference.source_recv_timestamp_ns}"
+                )
+
+            all_entries: Dict[str, AssociationSourceSelection] = {
+                reference.topic: reference
+            }
+            categorised_entries = [
+                (entry, "PointCloud2") for entry in group.associated_lidars
+            ] + [
+                (entry, None) for entry in group.cameras
+            ]
+            for raw_entry, expected_entry_type in categorised_entries:
+                selection = self._association_entry_selection(
+                    raw_entry, group_header_ns
+                )
+                if selection.topic in all_entries:
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} contains duplicate topic "
+                        f"{selection.topic}"
+                    )
+                if expected_entry_type is not None:
+                    if selection.message_type != expected_entry_type:
+                        raise RuntimeError(
+                            f"AssociationGroup {group_id} LiDAR {selection.topic} "
+                            f"has message type {selection.message_type!r}, expected "
+                            f"{expected_entry_type!r}"
+                        )
+                    expected_bag_type = "sensor_msgs/msg/PointCloud2"
+                elif selection.message_type == "CompressedImage":
+                    expected_bag_type = "sensor_msgs/msg/CompressedImage"
+                elif selection.message_type == "Image":
+                    expected_bag_type = "sensor_msgs/msg/Image"
+                else:
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} camera {selection.topic} has "
+                        f"unsupported message type {selection.message_type!r}"
+                    )
+                actual_bag_type = topic_types.get(selection.topic)
+                if actual_bag_type is None:
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} refers to absent topic "
+                        f"{selection.topic}"
+                    )
+                if actual_bag_type != expected_bag_type:
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} entry {selection.topic} says "
+                        f"{selection.message_type!r}, but the bag topic type is "
+                        f"{actual_bag_type!r}"
+                    )
+                all_entries[selection.topic] = selection
+
+            missing_topics = [
+                topic for topic in required_types if topic not in all_entries
+            ]
+            if missing_topics:
+                raise RuntimeError(
+                    f"AssociationGroup {group_id} is missing required sensor topics: "
+                    + ", ".join(missing_topics)
+                )
+            selected_sources = {
+                topic: all_entries[topic] for topic in required_types
+            }
+            for topic in LIDAR_TOPICS:
+                if selected_sources[topic].message_type != "PointCloud2":
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} required LiDAR {topic} is not "
+                        "a PointCloud2 entry"
+                    )
+            for topic in self.camera_topics.values():
+                if selected_sources[topic].message_type != "CompressedImage":
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} required camera {topic} is not "
+                        "a CompressedImage entry"
+                    )
+
+            if reference.source_topic_index in reference_topic_indices:
+                raise RuntimeError(
+                    f"Top-LiDAR topic ordinal {reference.source_topic_index} is "
+                    "referenced by more than one AssociationGroup"
+                )
+            if reference.source_record_index in reference_record_indices:
+                raise RuntimeError(
+                    f"Top-LiDAR source record {reference.source_record_index} is "
+                    "referenced by more than one AssociationGroup"
+                )
+            reference_topic_indices.add(reference.source_topic_index)
+            reference_record_indices.add(reference.source_record_index)
+            groups_by_id[group_id] = AssociationFrameSelection(
+                group_id=group_id,
+                group_header_ns=group_header_ns,
+                group_frame_id=str(group.header.frame_id),
+                association_record_recv_ns=int(record_ns),
+                sources=selected_sources,
+            )
+
+        group_count = len(groups_by_id)
+        if group_count == 0:
+            raise RuntimeError(f"Association topic contains no records: {association_topic}")
+        if group_count != top_record_count:
+            raise RuntimeError(
+                f"AssociationGroup count {group_count} does not equal top-LiDAR "
+                f"record count {top_record_count}"
+            )
+        expected_ids = set(range(group_count))
+        actual_ids = set(groups_by_id)
+        if actual_ids != expected_ids:
+            missing_ids = sorted(expected_ids - actual_ids)
+            unexpected_ids = sorted(actual_ids - expected_ids)
+            raise RuntimeError(
+                "AssociationGroup IDs are incomplete: "
+                f"missing={missing_ids}, unexpected={unexpected_ids}"
+            )
+        if reference_topic_indices != set(range(top_record_count)):
+            missing_ordinals = sorted(
+                set(range(top_record_count)) - reference_topic_indices
+            )
+            unexpected_ordinals = sorted(
+                reference_topic_indices - set(range(top_record_count))
+            )
+            raise RuntimeError(
+                "AssociationGroups do not select every top-LiDAR record exactly "
+                f"once: missing_ordinals={missing_ordinals}, "
+                f"unexpected_ordinals={unexpected_ordinals}"
+            )
+
+        frames = [groups_by_id[group_id] for group_id in range(group_count)]
+        return frames, AssociationGroup, top_record_count
+
+    def _association_frame_report(
+        self,
+        output_index: int,
+        frame: AssociationFrameSelection,
+        resolved: Mapping[str, ResolvedAssociationMessage],
+    ) -> Dict[str, object]:
+        source_details: Dict[str, Dict[str, object]] = {}
+        for topic, selection in frame.sources.items():
+            actual = resolved[topic]
+            source_details[topic] = {
+                "name": selection.name,
+                "message_type": selection.message_type,
+                "source_topic_index": selection.source_topic_index,
+                "source_record_index": selection.source_record_index,
+                "source_physical_record_index": (
+                    actual.source_physical_record_index
+                ),
+                "header_ns": actual.stamped.header_ns,
+                "source_recv_timestamp_ns": actual.stamped.record_ns,
+                "source_send_timestamp_ns": selection.source_send_timestamp_ns,
+                "timestamp_offset_ms": selection.timestamp_offset_ms,
+                "delta_from_reference_ns": selection.delta_from_reference_ns,
+                "residual_ns": selection.residual_ns,
+            }
+
+        reference = frame.sources[LIDAR_TOPICS[0]]
+        return {
+            "output_index": output_index,
+            "group_id": frame.group_id,
+            "association_group_id": frame.group_id,
+            "association_record_receive_ns": frame.association_record_recv_ns,
+            "association_record_physical_index": (
+                frame.association_physical_record_index
+            ),
+            "group_header_ns": frame.group_header_ns,
+            "group_frame_id": frame.group_frame_id,
+            "reference_ordinal": reference.source_topic_index,
+            "reference_header_ns": reference.header_ns,
+            "reference_record_ns": reference.source_recv_timestamp_ns,
+            "reference_record_latency_ms": (
+                reference.source_recv_timestamp_ns - reference.header_ns
+            )
+            / 1_000_000.0,
+            "source_offsets_ms": {
+                topic: selection.delta_from_reference_ns / 1_000_000.0
+                for topic, selection in frame.sources.items()
+            },
+            "configured_offsets_ms": {
+                topic: selection.timestamp_offset_ms
+                for topic, selection in frame.sources.items()
+            },
+            "source_header_ns": {
+                topic: selection.header_ns
+                for topic, selection in frame.sources.items()
+            },
+            "source_receive_ns": {
+                topic: selection.source_recv_timestamp_ns
+                for topic, selection in frame.sources.items()
+            },
+            "source_record_ns": {
+                topic: selection.source_recv_timestamp_ns
+                for topic, selection in frame.sources.items()
+            },
+            "source_send_ns": {
+                topic: selection.source_send_timestamp_ns
+                for topic, selection in frame.sources.items()
+            },
+            "source_ordinals": {
+                topic: selection.source_topic_index
+                for topic, selection in frame.sources.items()
+            },
+            "source_record_indices": {
+                topic: selection.source_record_index
+                for topic, selection in frame.sources.items()
+            },
+            "source_physical_record_indices": {
+                topic: resolved[topic].source_physical_record_index
+                for topic in frame.sources
+            },
+            "delta_from_reference_ns": {
+                topic: selection.delta_from_reference_ns
+                for topic, selection in frame.sources.items()
+            },
+            "residual_ns": {
+                topic: selection.residual_ns
+                for topic, selection in frame.sources.items()
+            },
+            "sources": source_details,
+        }
+
+    def _convert_association_stream(
+        self, staging: Path, calibration: Calibration
+    ) -> Dict[str, object]:
+        frames, AssociationGroup, top_record_count = self._read_association_groups()
+        association_topic = self.options.association_topic
+        required_topics = tuple(LIDAR_TOPICS) + tuple(self.camera_topics.values())
+        selector_map: Dict[
+            Tuple[str, int],
+            List[Tuple[AssociationFrameSelection, AssociationSourceSelection]],
+        ] = {}
+        for frame in frames:
+            for topic in required_topics:
+                selection = frame.sources[topic]
+                selector_key = (topic, selection.source_topic_index)
+                existing_uses = selector_map.setdefault(selector_key, [])
+                if existing_uses:
+                    existing = existing_uses[0][1]
+                    identity_fields = (
+                        "name",
+                        "message_type",
+                        "header_ns",
+                        "timestamp_offset_ms",
+                        "source_record_index",
+                        "source_recv_timestamp_ns",
+                        "source_send_timestamp_ns",
+                    )
+                    inconsistent_fields = [
+                        field
+                        for field in identity_fields
+                        if getattr(existing, field) != getattr(selection, field)
+                    ]
+                    if inconsistent_fields:
+                        raise RuntimeError(
+                            f"Reused association selector {selector_key} has "
+                            "inconsistent source identity fields: "
+                            + ", ".join(inconsistent_fields)
+                        )
+                existing_uses.append((frame, selection))
+
+        output_group_count = len(frames)
+        if self.options.max_frames:
+            output_group_count = min(output_group_count, self.options.max_frames)
+        output_group_ids = {
+            frame.group_id for frame in frames[:output_group_count]
+        }
+        pending: Dict[int, Dict[str, ResolvedAssociationMessage]] = {}
+        converted_frames: List[Dict[str, object]] = []
+        lidar_statistics: List[Dict[str, object]] = []
+        next_output_position = 0
+        topic_ordinals = {topic: 0 for topic in required_topics}
+        resolved_selector_keys = set()
+        resolved_selector_occurrences = 0
+        seen_group_records = set()
+        source_record_index = 0
+        physical_record_index = 0
+        previous_was_original = False
+        previous_original: Optional[Tuple[str, int, Optional[int], int]] = None
+
+        def write_ready_frames() -> None:
+            nonlocal next_output_position
+            while next_output_position < output_group_count:
+                frame = frames[next_output_position]
+                selected = pending.get(frame.group_id)
+                if (
+                    selected is None
+                    or len(selected) != len(required_topics)
+                    or frame.association_physical_record_index is None
+                ):
+                    break
+                frame_index = len(converted_frames)
+                lidar_stat = self._write_frame(
+                    staging,
+                    frame_index,
+                    {
+                        topic: selected[topic].stamped
+                        for topic in required_topics
+                    },
+                    calibration,
+                )
+                lidar_statistics.append(lidar_stat)
+                converted_frames.append(
+                    self._association_frame_report(frame_index, frame, selected)
+                )
+                del pending[frame.group_id]
+                next_output_position += 1
+                if frame_index == 0 or (frame_index + 1) % 10 == 0:
+                    self.get_logger().info(f"Wrote frame {frame_index + 1}")
+
+        reader = _open_file_order_reader(self.bag_file)
+        while reader.has_next():
+            topic, serialised, record_ns = reader.read_next()
+            record_ns = int(record_ns)
+            if topic == association_topic:
+                try:
+                    group = deserialize_message(serialised, AssociationGroup)
+                except Exception as error:
+                    raise RuntimeError(
+                        f"Could not deserialize AssociationGroup at physical record "
+                        f"{physical_record_index}"
+                    ) from error
+                group_id = int(group.id)
+                if group_id >= len(frames):
+                    raise RuntimeError(
+                        f"AssociationGroup at physical record {physical_record_index} "
+                        f"has invalid id {group_id}"
+                    )
+                if group_id in seen_group_records:
+                    raise RuntimeError(f"Duplicate AssociationGroup id: {group_id}")
+                frame = frames[group_id]
+                if record_ns != frame.association_record_recv_ns:
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} receive timestamp changed "
+                        "between validation passes"
+                    )
+                reference = frame.sources[LIDAR_TOPICS[0]]
+                if not previous_was_original or previous_original is None:
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} does not immediately follow "
+                        "an original source record in physical MCAP order"
+                    )
+                (
+                    previous_topic,
+                    previous_source_index,
+                    previous_topic_ordinal,
+                    previous_physical_index,
+                ) = previous_original
+                if (
+                    previous_physical_index + 1 != physical_record_index
+                    or previous_topic != LIDAR_TOPICS[0]
+                    or previous_source_index != reference.source_record_index
+                    or previous_topic_ordinal != reference.source_topic_index
+                ):
+                    raise RuntimeError(
+                        f"AssociationGroup {group_id} is not immediately after its "
+                        "declared top-LiDAR source record"
+                    )
+                frame.association_physical_record_index = physical_record_index
+                seen_group_records.add(group_id)
+                previous_was_original = False
+                physical_record_index += 1
+                write_ready_frames()
+                continue
+
+            current_source_record_index = source_record_index
+            source_record_index += 1
+            current_topic_ordinal: Optional[int] = None
+            if topic in topic_ordinals:
+                current_topic_ordinal = topic_ordinals[topic]
+                topic_ordinals[topic] += 1
+                selector_key = (topic, current_topic_ordinal)
+                selector_uses = selector_map.get(selector_key)
+                if selector_uses:
+                    message_class = (
+                        PointCloud2 if topic in LIDAR_TOPICS else CompressedImage
+                    )
+                    try:
+                        message = deserialize_message(serialised, message_class)
+                    except Exception as error:
+                        raise RuntimeError(
+                            f"Could not deserialize selected source {topic} ordinal "
+                            f"{current_topic_ordinal}"
+                        ) from error
+                    actual_header_ns = _stamp_ns(message)
+                    resolved_selector_keys.add(selector_key)
+                    for frame, selection in selector_uses:
+                        if current_topic_ordinal != selection.source_topic_index:
+                            raise RuntimeError(
+                                f"AssociationGroup {frame.group_id} selected {topic} "
+                                "topic ordinal does not match the source record"
+                            )
+                        if actual_header_ns != selection.header_ns:
+                            raise RuntimeError(
+                                f"AssociationGroup {frame.group_id} selected {topic} "
+                                f"ordinal {current_topic_ordinal} with Header.stamp "
+                                f"{actual_header_ns}, expected {selection.header_ns}"
+                            )
+                        if record_ns != selection.source_recv_timestamp_ns:
+                            raise RuntimeError(
+                                f"AssociationGroup {frame.group_id} selected {topic} "
+                                f"ordinal {current_topic_ordinal} with receive timestamp "
+                                f"{record_ns}, expected "
+                                f"{selection.source_recv_timestamp_ns}"
+                            )
+                        if (
+                            current_source_record_index
+                            != selection.source_record_index
+                        ):
+                            raise RuntimeError(
+                                f"AssociationGroup {frame.group_id} selected {topic} "
+                                f"ordinal {current_topic_ordinal} at source record "
+                                f"{current_source_record_index}, expected "
+                                f"{selection.source_record_index}"
+                            )
+                        if topic == LIDAR_TOPICS[0] and (
+                            actual_header_ns != frame.group_header_ns
+                            or str(message.header.frame_id) != frame.group_frame_id
+                        ):
+                            raise RuntimeError(
+                                f"AssociationGroup {frame.group_id} Header differs "
+                                "from its selected top-LiDAR source Header"
+                            )
+                        resolved_selector_occurrences += 1
+                        if frame.group_id in output_group_ids:
+                            resolved = ResolvedAssociationMessage(
+                                stamped=StampedMessage(
+                                    header_ns=actual_header_ns,
+                                    record_ns=record_ns,
+                                    ordinal=current_topic_ordinal,
+                                    message=message,
+                                ),
+                                source_record_index=current_source_record_index,
+                                source_physical_record_index=physical_record_index,
+                            )
+                            selected = pending.setdefault(frame.group_id, {})
+                            if topic in selected:
+                                raise RuntimeError(
+                                    f"AssociationGroup {frame.group_id} source {topic} "
+                                    "was resolved more than once"
+                                )
+                            selected[topic] = resolved
+
+            previous_original = (
+                topic,
+                current_source_record_index,
+                current_topic_ordinal,
+                physical_record_index,
+            )
+            previous_was_original = True
+            physical_record_index += 1
+            write_ready_frames()
+
+        expected_group_ids = set(range(len(frames)))
+        if seen_group_records != expected_group_ids:
+            raise RuntimeError(
+                "AssociationGroup records changed or disappeared between validation "
+                f"passes: missing={sorted(expected_group_ids - seen_group_records)}"
+            )
+        expected_selector_occurrences = len(frames) * len(required_topics)
+        if resolved_selector_occurrences != expected_selector_occurrences:
+            missing_selectors = sorted(
+                selector for selector in selector_map
+                if selector not in resolved_selector_keys
+            )
+            raise RuntimeError(
+                "Not every AssociationGroup sensor selector resolved exactly: "
+                f"resolved={resolved_selector_occurrences}, "
+                f"expected={expected_selector_occurrences}, "
+                f"missing_selectors={missing_selectors}"
+            )
+        if topic_ordinals[LIDAR_TOPICS[0]] != top_record_count:
+            raise RuntimeError(
+                f"Physical-order pass found {topic_ordinals[LIDAR_TOPICS[0]]} "
+                f"top-LiDAR records, expected {top_record_count}"
+            )
+        if len(converted_frames) != output_group_count:
+            incomplete_groups = sorted(
+                frame.group_id for frame in frames[:output_group_count]
+                if frame.group_id in pending
+            )
+            raise RuntimeError(
+                f"Only wrote {len(converted_frames)} of {output_group_count} "
+                f"association-selected frames; incomplete_groups={incomplete_groups}"
+            )
+
+        return {
+            "timestamp_source": (
+                "AssociationGroup entries, validated against ROS message Header.stamp"
+            ),
+            "reference_topic": LIDAR_TOPICS[0],
+            "sync_tolerance_ms": None,
+            "selection_mode": "association_groups",
+            "source_read_order": "file",
+            "association_topic": association_topic,
+            "association_group_count": len(frames),
+            "source_top_lidar_record_count": top_record_count,
+            "source_original_record_count": source_record_index,
+            "source_physical_record_count": physical_record_index,
+            "frames": converted_frames,
+            "skipped_references": [],
+            "lidar_statistics": lidar_statistics,
+            "messages_seen": topic_ordinals,
+            "selector_validation": {
+                "status": "complete",
+                "selected_sources_per_group": len(required_topics),
+                "selector_occurrences": expected_selector_occurrences,
+                "unique_source_records": len(resolved_selector_keys),
+                "reused_selector_occurrences": (
+                    expected_selector_occurrences - len(resolved_selector_keys)
+                ),
+                "validated_fields": [
+                    "topic",
+                    "source_topic_index",
+                    "Header.stamp",
+                    "source_recv_timestamp_ns",
+                    "source_record_index",
+                ],
+                "source_send_timestamp_note": (
+                    "Values are recorded from AssociationGroup entries; the "
+                    "rosbag2_py SequentialReader API exposes receive timestamps only."
+                ),
+            },
+        }
 
     def _convert_stream(
         self, staging: Path, calibration: Calibration
@@ -891,8 +1644,11 @@ class BevFusionBagConverter(Node):
         self._write_lidar_list(staging, frame_count, fps)
         self._write_pipeline_config(staging, calibration, fps)
 
+        association_mode = (
+            conversion.get("selection_mode") == "association_groups"
+        )
         report = {
-            "schema_version": 1,
+            "schema_version": 2 if association_mode else 1,
             "status": "complete",
             "input_bag": str(self.bag_file),
             "warning": (
@@ -926,6 +1682,14 @@ class BevFusionBagConverter(Node):
                 "triton_restart_required_after_calibration_change": True,
             },
         }
+        if association_mode:
+            report.update(
+                {
+                    "selection_mode": conversion["selection_mode"],
+                    "source_read_order": conversion["source_read_order"],
+                    "association_topic": conversion["association_topic"],
+                }
+            )
         (staging / "conversion_report.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8"
         )
@@ -1067,6 +1831,22 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Stop after N accepted frames for a smoke test; 0 converts all",
+    )
+    parser.add_argument(
+        "--use-sensor-associations",
+        action="store_true",
+        help=(
+            "Select the six cameras and four LiDARs from AssociationGroup "
+            "messages instead of legacy zero-offset nearest-neighbour matching"
+        ),
+    )
+    parser.add_argument(
+        "--association-topic",
+        default="/multi_lidar_cam_association/groups",
+        help=(
+            "AssociationGroup topic used with --use-sensor-associations "
+            "(default: /multi_lidar_cam_association/groups)"
+        ),
     )
     return parser
 

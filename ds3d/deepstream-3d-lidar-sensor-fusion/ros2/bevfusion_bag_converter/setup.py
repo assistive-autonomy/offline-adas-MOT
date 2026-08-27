@@ -10,8 +10,18 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
+        (
+            "share/" + package_name + "/config",
+            ["config/bevfusion_rviz_playback_qos.yaml"],
+        ),
+        (
+            "share/" + package_name + "/rviz",
+            ["rviz/bevfusion_map.rviz"],
+        ),
     ],
     install_requires=["setuptools"],
+    tests_require=["pytest"],
+    test_suite="test",
     zip_safe=True,
     maintainer="Farhad",
     maintainer_email="farhad@example.com",

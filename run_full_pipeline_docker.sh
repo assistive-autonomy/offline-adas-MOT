@@ -22,7 +22,7 @@ readonly CONFIG_FILE
 
 usage() {
   echo "Usage: $0" >&2
-  echo "Configure input_bag and output_bag in: ${CONFIG_FILE}" >&2
+  echo "Configure input_bag, output_bag, and optional association in: ${CONFIG_FILE}" >&2
 }
 
 if [[ $# -ne 0 ]]; then
@@ -72,7 +72,8 @@ if not isinstance(config, dict):
     fail("the YAML document must be a mapping")
 
 required_keys = ("input_bag", "output_bag")
-unknown_keys = [key for key in config if key not in required_keys]
+allowed_keys = (*required_keys, "association")
+unknown_keys = [key for key in config if key not in allowed_keys]
 if unknown_keys:
     fail(f"unknown key(s): {', '.join(map(str, unknown_keys))}")
 
@@ -85,17 +86,23 @@ for key in required_keys:
         fail(f"{key} cannot contain NUL or newline characters")
     values.append(value)
 
+association = config.get("association", False)
+if not isinstance(association, bool):
+    fail("association must be a boolean")
+values.append("true" if association else "false")
+
 print(*values, sep="\n")
 PY
 ) || exit $?
 
 mapfile -t CONFIG_VALUES <<< "${CONFIG_OUTPUT}"
-if [[ ${#CONFIG_VALUES[@]} -ne 2 ]]; then
-  echo "Invalid pipeline config: expected input_bag and output_bag." >&2
+if [[ ${#CONFIG_VALUES[@]} -ne 3 ]]; then
+  echo "Invalid pipeline config: expected input_bag, output_bag, and association." >&2
   exit 2
 fi
 CONFIG_INPUT_BAG=${CONFIG_VALUES[0]}
 CONFIG_OUTPUT_BAG=${CONFIG_VALUES[1]}
+CONFIG_ASSOCIATION=${CONFIG_VALUES[2]}
 
 host_jazzy_available() {
   [[ -f /opt/ros/jazzy/setup.bash ]] && bash -c '
@@ -188,7 +195,81 @@ if [[ "${OUTPUT_BAG}" == "/" || "${OUTPUT_ROOT}" == "/" ]]; then
 fi
 PIPELINE_ENTRY_POINT="${PROJECT_ROOT}/ds3d/deepstream-3d-lidar-sensor-fusion/ros2/bevfusion_full_pipeline/run_full_pipeline.sh"
 
-for PATH_VALUE in "${INPUT_BAG}" "${PROJECT_ROOT}" "${OUTPUT_ROOT}"; do
+ASSOCIATION_SOURCE=""
+ASSOCIATED_BAG=""
+ASSOCIATION_DOCKER_OPTIONS=()
+ASSOCIATION_DATA_MOUNT_OPTIONS=()
+ASSOCIATION_PIPELINE_OPTIONS=()
+if [[ "${CONFIG_ASSOCIATION}" == true ]]; then
+  if [[ ! -d "${INPUT_BAG}" ]]; then
+    echo "association: true requires input_bag to be a rosbag directory, not a single .mcap file: ${INPUT_BAG}" >&2
+    exit 2
+  fi
+
+  ASSOCIATED_BAG="${INPUT_BAG%/}_associated"
+  # Association mode keeps every generated bag beside the configured plain
+  # FastLIO bag. The Python runner appends _tracked to this BEV path.
+  OUTPUT_BAG="${ASSOCIATED_BAG}_bev"
+  OUTPUT_ROOT=$(dirname -- "${OUTPUT_BAG}")
+  ASSOCIATION_OUTPUT_PARENT=$(dirname -- "${ASSOCIATED_BAG}")
+  if [[ "${ASSOCIATION_OUTPUT_PARENT}" == "/" ]]; then
+    echo "Cannot create the associated bag beside a root-level input bag: ${INPUT_BAG}" >&2
+    exit 2
+  fi
+  if [[ ! -d "${ASSOCIATION_OUTPUT_PARENT}" || ! -w "${ASSOCIATION_OUTPUT_PARENT}" ]]; then
+    echo "The associated bag parent must be an existing writable directory: ${ASSOCIATION_OUTPUT_PARENT}" >&2
+    exit 2
+  fi
+  if [[ "${OUTPUT_BAG}" == "${ASSOCIATED_BAG}" ||
+        "${OUTPUT_BAG}" == "${ASSOCIATED_BAG}/"* ||
+        "${ASSOCIATED_BAG}" == "${OUTPUT_BAG}/"* ]]; then
+    echo "Configured output_bag conflicts with the generated associated bag: ${ASSOCIATED_BAG}" >&2
+    exit 2
+  fi
+
+  ASSOCIATION_SOURCE_CANDIDATE=${MULTI_LIDAR_CAM_ASSOCIATION_SOURCE:-"${PROJECT_ROOT}/../multi_lidar_cam_association"}
+  if [[ ! -d "${ASSOCIATION_SOURCE_CANDIDATE}" ]]; then
+    echo "Association package source directory does not exist: ${ASSOCIATION_SOURCE_CANDIDATE}" >&2
+    echo "Set MULTI_LIDAR_CAM_ASSOCIATION_SOURCE to its absolute path." >&2
+    exit 2
+  fi
+  ASSOCIATION_SOURCE=$(realpath -e -- "${ASSOCIATION_SOURCE_CANDIDATE}")
+  for REQUIRED_FILE in \
+    package.xml \
+    CMakeLists.txt \
+    msg/AssociationEntry.msg \
+    msg/AssociationGroup.msg; do
+    if [[ ! -f "${ASSOCIATION_SOURCE}/${REQUIRED_FILE}" || ! -r "${ASSOCIATION_SOURCE}/${REQUIRED_FILE}" ]]; then
+      echo "Association package file is missing or unreadable: ${ASSOCIATION_SOURCE}/${REQUIRED_FILE}" >&2
+      exit 2
+    fi
+  done
+  ASSOCIATION_DOCKER_OPTIONS=(
+    --env "MULTI_LIDAR_CAM_ASSOCIATION_SOURCE=${ASSOCIATION_SOURCE}"
+    --env "BEVFUSION_ASSOCIATED_BAG=${ASSOCIATED_BAG}"
+    --mount "type=bind,source=${ASSOCIATION_SOURCE},target=${ASSOCIATION_SOURCE},readonly"
+  )
+  # The association output is created beside the plain input. Mount its parent
+  # writable, then overlay the input itself read-only below.
+  if [[ "${ASSOCIATION_OUTPUT_PARENT}" != "${PROJECT_ROOT}" &&
+        "${ASSOCIATION_OUTPUT_PARENT}" != "${PROJECT_ROOT}/"* &&
+        "${ASSOCIATION_OUTPUT_PARENT}" != "${OUTPUT_ROOT}" &&
+        "${ASSOCIATION_OUTPUT_PARENT}" != "${OUTPUT_ROOT}/"* ]]; then
+    ASSOCIATION_DATA_MOUNT_OPTIONS=(
+      --mount "type=bind,source=${ASSOCIATION_OUTPUT_PARENT},target=${ASSOCIATION_OUTPUT_PARENT}"
+    )
+  fi
+  ASSOCIATION_PIPELINE_OPTIONS=(
+    --use-sensor-associations
+    --association-topic /multi_lidar_cam_association/groups
+  )
+fi
+
+PATH_VALUES=("${INPUT_BAG}" "${PROJECT_ROOT}" "${OUTPUT_ROOT}")
+if [[ -n "${ASSOCIATION_SOURCE}" ]]; then
+  PATH_VALUES+=("${ASSOCIATION_SOURCE}" "${ASSOCIATED_BAG}" "${ASSOCIATION_OUTPUT_PARENT}")
+fi
+for PATH_VALUE in "${PATH_VALUES[@]}"; do
   if [[ "${PATH_VALUE}" == *','* || "${PATH_VALUE}" == *$'\n'* ]]; then
     echo "Docker bind-mount paths cannot contain commas or newlines: ${PATH_VALUE}" >&2
     exit 2
@@ -271,6 +352,11 @@ echo "Config:     ${CONFIG_FILE}"
 echo "Mode:       ${EXECUTION_MODE}"
 echo "Input bag:  ${INPUT_BAG}"
 echo "Output bag: ${OUTPUT_BAG}"
+echo "Association: ${CONFIG_ASSOCIATION}"
+if [[ -n "${ASSOCIATION_SOURCE}" ]]; then
+  echo "Association package: ${ASSOCIATION_SOURCE}"
+  echo "Associated bag: ${ASSOCIATED_BAG}"
+fi
 echo "GPU image:  ${SELECTED_BEVFUSION_IMAGE}"
 if [[ "${EXECUTION_MODE}" == native ]]; then
   echo "ROS runtime: host Jazzy"
@@ -284,9 +370,14 @@ if [[ ${PIPELINE_VALIDATE_ONLY:-0} == 1 ]]; then
 fi
 
 if [[ "${EXECUTION_MODE}" == native ]]; then
+  if [[ -n "${ASSOCIATION_SOURCE}" ]]; then
+    export MULTI_LIDAR_CAM_ASSOCIATION_SOURCE="${ASSOCIATION_SOURCE}"
+    export BEVFUSION_ASSOCIATED_BAG="${ASSOCIATED_BAG}"
+  fi
   exec "${PIPELINE_ENTRY_POINT}" "${INPUT_BAG}" \
     --docker-image "${SELECTED_BEVFUSION_IMAGE}" \
-    --output-bag "${OUTPUT_BAG}"
+    --output-bag "${OUTPUT_BAG}" \
+    "${ASSOCIATION_PIPELINE_OPTIONS[@]}"
 fi
 
 DOCKER_SOCKET_GID=$(stat -c '%g' "${DOCKER_SOCKET}")
@@ -318,12 +409,15 @@ docker run --rm --name "${ORCHESTRATION_CONTAINER_NAME}" \
   "${GROUP_OPTIONS[@]}" \
   --env HOME=/tmp \
   --env PYTHONUNBUFFERED=1 \
+  "${ASSOCIATION_DOCKER_OPTIONS[@]}" \
   --mount "type=bind,source=${DOCKER_SOCKET},target=${DOCKER_SOCKET}" \
   --mount "type=bind,source=${PROJECT_ROOT},target=${PROJECT_ROOT}" \
-  --mount "type=bind,source=${INPUT_BAG},target=${INPUT_BAG},readonly" \
+  "${ASSOCIATION_DATA_MOUNT_OPTIONS[@]}" \
   "${OUTPUT_MOUNT_OPTIONS[@]}" \
+  --mount "type=bind,source=${INPUT_BAG},target=${INPUT_BAG},readonly" \
   --workdir "${PROJECT_ROOT}" \
   "${ROS_IMAGE}" \
   "${PIPELINE_ENTRY_POINT}" "${INPUT_BAG}" \
     --docker-image "${SELECTED_BEVFUSION_IMAGE}" \
-    --output-bag "${OUTPUT_BAG}"
+    --output-bag "${OUTPUT_BAG}" \
+    "${ASSOCIATION_PIPELINE_OPTIONS[@]}"

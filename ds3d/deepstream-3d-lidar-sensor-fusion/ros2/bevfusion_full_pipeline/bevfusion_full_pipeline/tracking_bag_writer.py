@@ -24,6 +24,8 @@ from rclpy.serialization import deserialize_message, serialize_message
 from rclpy.utilities import remove_ros_args
 from rosbag2_py import (
     ConverterOptions,
+    ReadOrder,
+    ReadOrderSortBy,
     SequentialReader,
     SequentialWriter,
     StorageFilter,
@@ -38,6 +40,8 @@ from bevfusion_bag_converter.detection_exporter_node import marker_array_to_reco
 DETECTION_TOPIC = "/bevfusion/detections"
 TRACKING_TOPIC = "/bevfusion/tracks"
 MARKER_ARRAY_TYPE = "visualization_msgs/msg/MarkerArray"
+FILE_READ_ORDER = "file"
+LEGACY_READ_ORDER = "received_timestamp"
 TRACK_ID_PATTERN = re.compile(r"track_(?P<number>[0-9]{6})")
 TRACKING_GEOMETRY_VERSION = 2
 TRACKING_GEOMETRY_ALGORITHM = (
@@ -536,7 +540,10 @@ def _make_tracking_message(
     return result
 
 
-def _open_reader(bag: Path) -> SequentialReader:
+def _open_reader(
+    bag: Path,
+    source_read_order: str = LEGACY_READ_ORDER,
+) -> SequentialReader:
     reader = SequentialReader()
     reader.open(
         StorageOptions(uri=str(bag), storage_id="mcap"),
@@ -545,6 +552,16 @@ def _open_reader(bag: Path) -> SequentialReader:
             output_serialization_format="cdr",
         ),
     )
+    if source_read_order == FILE_READ_ORDER:
+        order = ReadOrder()
+        order.sort_by = ReadOrderSortBy.File
+        order.reverse = False
+        if not reader.set_read_order(order):
+            raise RuntimeError(
+                "the MCAP storage plugin does not support physical file-order reading"
+            )
+    elif source_read_order != LEGACY_READ_ORDER:
+        raise ValueError(f"unsupported source read order: {source_read_order!r}")
     return reader
 
 
@@ -639,8 +656,9 @@ def _read_detection_frames(
     topic: str,
     expected_records: Sequence[dict[str, object]],
     static_speed_threshold: float,
+    source_read_order: str = LEGACY_READ_ORDER,
 ) -> Tuple[list[DetectionFrame], object, list[object]]:
-    reader = _open_reader(bag)
+    reader = _open_reader(bag, source_read_order)
     topics = list(reader.get_all_topics_and_types())
     topic_by_name = {item.name: item for item in topics}
     if topic not in topic_by_name:
@@ -877,6 +895,10 @@ class TrackingBagWriter:
             getattr(options, "replace_existing", False)
         )
         self._validate_paths()
+        self.source_annotation_report = (
+            self.source_bag / "bevfusion_annotation_report.json"
+        )
+        self.source_read_order = self._load_source_provenance()
 
     def _validate_paths(self) -> None:
         if not self.source_bag.exists():
@@ -912,6 +934,38 @@ class TrackingBagWriter:
         ):
             raise ValueError("static speed threshold must be finite and non-negative")
 
+    def _load_source_provenance(self) -> str:
+        if not self.source_annotation_report.is_file():
+            raise ValueError(
+                "source bag has no BEV annotation report: "
+                f"{self.source_annotation_report}"
+            )
+        report = _load_json(self.source_annotation_report)
+        if report.get("status") != "complete":
+            raise ValueError(
+                "source BEV annotation report is not complete: "
+                f"{self.source_annotation_report}"
+            )
+        try:
+            reported_output = Path(str(report.get("output_bag", ""))).expanduser().resolve()
+        except (OSError, RuntimeError) as error:
+            raise ValueError(
+                "source BEV annotation report has an invalid output path: "
+                f"{self.source_annotation_report}"
+            ) from error
+        if reported_output != self.source_bag:
+            raise ValueError(
+                "source BEV annotation report belongs to a different bag: "
+                f"{self.source_annotation_report}"
+            )
+        source_read_order = report.get("source_read_order", LEGACY_READ_ORDER)
+        if source_read_order not in (FILE_READ_ORDER, LEGACY_READ_ORDER):
+            raise ValueError(
+                "source BEV annotation report has an unsupported read order: "
+                f"{self.source_annotation_report}"
+            )
+        return str(source_read_order)
+
     def run(self) -> dict[str, object]:
         detection_records = _load_detection_jsonl(self.detections_json)
         tracking = _load_json(self.tracking_json)
@@ -921,6 +975,7 @@ class TrackingBagWriter:
             self.detection_topic,
             detection_records,
             self.static_speed_threshold,
+            self.source_read_order,
         )
         if any(topic.name == self.tracking_topic for topic in source_topics):
             raise ValueError(
@@ -999,6 +1054,11 @@ class TrackingBagWriter:
                 "status": "complete",
                 "source_bag": str(self.source_bag),
                 "output_bag": str(self.output_bag),
+                "source_annotation_report": str(self.source_annotation_report),
+                "source_annotation_report_sha256": _sha256(
+                    self.source_annotation_report
+                ),
+                "source_read_order": self.source_read_order,
                 "detections_json": str(self.detections_json),
                 "detections_sha256": _sha256(self.detections_json),
                 "tracking_json": str(self.tracking_json),
@@ -1090,7 +1150,7 @@ class TrackingBagWriter:
         frames: Sequence[DetectionFrame],
         serialized_tracks: Sequence[bytes],
     ) -> dict[str, object]:
-        reader = _open_reader(self.source_bag)
+        reader = _open_reader(self.source_bag, self.source_read_order)
         writer = SequentialWriter()
         writer.open(
             StorageOptions(uri=str(staging), storage_id="mcap"),
@@ -1148,6 +1208,7 @@ class TrackingBagWriter:
                 f"wrote {detection_index} tracking messages for {len(frames)} frames"
             )
         return {
+            "source_read_order": self.source_read_order,
             "source_message_count": source_count,
             "tracking_message_count": detection_index,
             "output_message_count": source_count + detection_index,
@@ -1163,7 +1224,7 @@ class TrackingBagWriter:
         serialized_tracks: Sequence[bytes],
         copy_stats: Mapping[str, object],
     ) -> dict[str, object]:
-        reader = _open_reader(staging)
+        reader = _open_reader(staging, self.source_read_order)
         source_digest = hashlib.sha256()
         source_counts: Counter[str] = Counter()
         source_count = 0
@@ -1216,6 +1277,10 @@ class TrackingBagWriter:
             )
         return {
             "verified": True,
+            "source_read_order": self.source_read_order,
+            "physical_file_order_preserved": (
+                self.source_read_order == FILE_READ_ORDER
+            ),
             "source_message_count": source_count,
             "tracking_message_count": tracking_count,
             "output_message_count": output_count,

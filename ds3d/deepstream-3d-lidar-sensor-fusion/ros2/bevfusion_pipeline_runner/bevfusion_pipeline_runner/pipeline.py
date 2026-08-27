@@ -31,6 +31,11 @@ DEFAULT_IMAGE = os.environ.get(
     "BEVFUSION_IMAGE", "deepstream-triton-bevfusion:9.1"
 )
 DEFAULT_TRITON_URL = "http://127.0.0.1:8000"
+DEFAULT_ASSOCIATION_TOPIC = "/multi_lidar_cam_association/groups"
+ASSOCIATION_SELECTION_MODE = "association_groups"
+LEGACY_SELECTION_MODE = "zero_offset_nearest_neighbor"
+FILE_READ_ORDER = "file"
+LEGACY_READ_ORDER = "received_timestamp"
 EXPECTED_RECORD_KEYS = ("timestamp", "ground_truth", "detections")
 EXPECTED_DETECTION_KEYS = (
     "object_id",
@@ -266,7 +271,106 @@ def _load_json(path: Path) -> Dict[str, object]:
     return value
 
 
-def completed_dataset(paths: PipelinePaths) -> bool:
+def _association_options(
+    options: argparse.Namespace,
+) -> Tuple[bool, str]:
+    return (
+        bool(getattr(options, "use_sensor_associations", False)),
+        str(getattr(options, "association_topic", DEFAULT_ASSOCIATION_TOPIC)),
+    )
+
+
+def _conversion_mode(
+    report: Dict[str, object],
+    report_path: Path,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    synchronization = report.get("synchronization")
+    if synchronization is None:
+        synchronization = {}
+    if not isinstance(synchronization, dict):
+        raise ValueError(
+            f"conversion report has no synchronization object: {report_path}"
+        )
+    values = []
+    for key in ("selection_mode", "source_read_order", "association_topic"):
+        candidates = [
+            value
+            for value in (report.get(key), synchronization.get(key))
+            if value is not None
+        ]
+        if any(not isinstance(value, str) for value in candidates):
+            raise ValueError(
+                f"conversion report {key} is not a string: {report_path}"
+            )
+        if len(set(candidates)) > 1:
+            raise ValueError(
+                f"conversion report has conflicting {key} values: {report_path}"
+            )
+        values.append(candidates[0] if candidates else None)
+    selection_mode, source_read_order, association_topic = values
+    for name, value in (
+        ("selection_mode", selection_mode),
+        ("source_read_order", source_read_order),
+        ("association_topic", association_topic),
+    ):
+        if value is not None and not isinstance(value, str):
+            raise ValueError(
+                f"conversion report {name} is not a string: {report_path}"
+            )
+    return selection_mode, source_read_order, association_topic
+
+
+def _validate_conversion_mode(
+    report: Dict[str, object],
+    report_path: Path,
+    use_sensor_associations: bool,
+    association_topic: str,
+) -> str:
+    selection_mode, source_read_order, reported_topic = _conversion_mode(
+        report, report_path
+    )
+    if use_sensor_associations:
+        if selection_mode != ASSOCIATION_SELECTION_MODE:
+            raise ValueError(
+                "dataset was created without the requested sensor associations: "
+                f"{report_path}"
+            )
+        if source_read_order != FILE_READ_ORDER:
+            raise ValueError(
+                f"association dataset does not use physical file order: {report_path}"
+            )
+        if reported_topic != association_topic:
+            raise ValueError(
+                "association dataset names a different association topic: "
+                f"{report_path}"
+            )
+        return FILE_READ_ORDER
+
+    if selection_mode == ASSOCIATION_SELECTION_MODE:
+        raise ValueError(
+            "dataset was created with sensor associations but this run disabled "
+            f"them: {report_path}"
+        )
+    if selection_mode not in (None, LEGACY_SELECTION_MODE):
+        raise ValueError(
+            f"dataset has an unsupported selection mode: {report_path}"
+        )
+    if source_read_order not in (None, LEGACY_READ_ORDER):
+        raise ValueError(
+            f"legacy dataset has an incompatible source read order: {report_path}"
+        )
+    if reported_topic is not None:
+        raise ValueError(
+            f"legacy dataset unexpectedly names an association topic: {report_path}"
+        )
+    return LEGACY_READ_ORDER
+
+
+def completed_dataset(
+    paths: PipelinePaths,
+    use_sensor_associations: bool = False,
+    association_topic: str = DEFAULT_ASSOCIATION_TOPIC,
+) -> bool:
     """Return true only for a complete dataset made from the requested bag."""
     if not paths.dataset_root.exists():
         return False
@@ -281,10 +385,20 @@ def completed_dataset(paths: PipelinePaths) -> bool:
         raise ValueError(f"dataset report is not complete: {report_path}")
     if _resolved(report.get("input_bag", "")) != paths.input_bag:
         raise ValueError(f"dataset was created from a different bag: {report_path}")
+    _validate_conversion_mode(
+        report,
+        report_path,
+        use_sensor_associations,
+        association_topic,
+    )
     return True
 
 
-def completed_output_bag(paths: PipelinePaths) -> bool:
+def completed_output_bag(
+    paths: PipelinePaths,
+    use_sensor_associations: bool = False,
+    association_topic: str = DEFAULT_ASSOCIATION_TOPIC,
+) -> bool:
     """Return true only for a complete annotation of the requested input."""
     if not paths.output_bag.exists():
         return False
@@ -295,6 +409,18 @@ def completed_output_bag(paths: PipelinePaths) -> bool:
             f"incomplete output bag already exists; move it aside: {paths.output_bag}"
         )
     report = _load_json(report_path)
+    conversion_report_path = paths.dataset_root / "conversion_report.json"
+    if not conversion_report_path.is_file():
+        raise ValueError(
+            f"converted dataset has no completion report: {conversion_report_path}"
+        )
+    conversion_report = _load_json(conversion_report_path)
+    source_read_order = _validate_conversion_mode(
+        conversion_report,
+        conversion_report_path,
+        use_sensor_associations,
+        association_topic,
+    )
     expected = {
         "source_bag": paths.input_bag,
         "converted_dataset": paths.dataset_root,
@@ -307,6 +433,31 @@ def completed_output_bag(paths: PipelinePaths) -> bool:
             raise ValueError(
                 f"annotation report {key} does not match this run: {report_path}"
             )
+    provenance_keys = (
+        "conversion_report",
+        "conversion_report_sha256",
+        "source_read_order",
+    )
+    present = tuple(key in report for key in provenance_keys)
+    if any(present) and not all(present):
+        raise ValueError(
+            f"annotation report has incomplete conversion provenance: {report_path}"
+        )
+    if all(present):
+        if (
+            _resolved(report["conversion_report"]) != conversion_report_path
+            or report["conversion_report_sha256"]
+            != _sha256(conversion_report_path)
+            or report["source_read_order"] != source_read_order
+        ):
+            raise ValueError(
+                f"annotation report is stale for this conversion: {report_path}"
+            )
+    elif use_sensor_associations:
+        raise ValueError(
+            "association-aware annotation report has no conversion provenance: "
+            f"{report_path}"
+        )
     if not any(paths.output_bag.glob("*.mcap")):
         raise ValueError(f"completed output bag has no MCAP file: {paths.output_bag}")
     return True
@@ -940,7 +1091,11 @@ def completed_tracking(paths: PipelinePaths) -> bool:
         return False
 
 
-def completed_tracked_output_bag(paths: PipelinePaths) -> bool:
+def completed_tracked_output_bag(
+    paths: PipelinePaths,
+    use_sensor_associations: bool = False,
+    association_topic: str = DEFAULT_ASSOCIATION_TOPIC,
+) -> bool:
     """Return true only for a verified 3D-track append of the current artifacts."""
     if not paths.tracked_output_bag.exists():
         return False
@@ -953,6 +1108,27 @@ def completed_tracked_output_bag(paths: PipelinePaths) -> bool:
             "incomplete tracked output bag already exists; move it aside: "
             f"{paths.tracked_output_bag}"
         )
+    if not completed_output_bag(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
+        raise ValueError(
+            f"tracked bag source annotation is unavailable: {paths.output_bag}"
+        )
+    annotation_report_path = paths.output_bag / "bevfusion_annotation_report.json"
+    annotation_report = _load_json(annotation_report_path)
+    annotation_provenance_keys = (
+        "conversion_report",
+        "conversion_report_sha256",
+        "source_read_order",
+    )
+    annotation_has_provenance = all(
+        key in annotation_report for key in annotation_provenance_keys
+    )
+    source_read_order = annotation_report.get(
+        "source_read_order", LEGACY_READ_ORDER
+    )
     report = _load_json(report_path)
     expected = {
         "source_bag": str(paths.output_bag),
@@ -966,6 +1142,32 @@ def completed_tracked_output_bag(paths: PipelinePaths) -> bool:
     }
     if report.get("status") != "complete":
         raise ValueError(f"tracked bag report is not complete: {report_path}")
+    provenance_keys = (
+        "source_annotation_report",
+        "source_annotation_report_sha256",
+        "source_read_order",
+    )
+    present = tuple(key in report for key in provenance_keys)
+    if any(present) and not all(present):
+        raise ValueError(
+            f"tracked bag report has incomplete source provenance: {report_path}"
+        )
+    if all(present):
+        if (
+            _resolved(report["source_annotation_report"])
+            != annotation_report_path
+            or report["source_annotation_report_sha256"]
+            != _sha256(annotation_report_path)
+            or report["source_read_order"] != source_read_order
+        ):
+            return False
+    elif use_sensor_associations:
+        raise ValueError(
+            "association-aware tracked bag has no annotation provenance: "
+            f"{report_path}"
+        )
+    elif annotation_has_provenance:
+        return False
     verification = report.get("verification", {})
     copy = report.get("copy", {})
     source_count = copy.get("source_message_count") if isinstance(copy, dict) else None
@@ -978,6 +1180,10 @@ def completed_tracked_output_bag(paths: PipelinePaths) -> bool:
         or not verification.get("verified")
         or not verification.get(
             "all_source_records_byte_identical_and_in_order"
+        )
+        or (
+            all(present)
+            and verification.get("source_read_order") != source_read_order
         )
         or not all(
             type(value) is int
@@ -1020,28 +1226,39 @@ def completed_tracked_output_bag(paths: PipelinePaths) -> bool:
 
 
 def _convert(paths: PipelinePaths, options: argparse.Namespace) -> None:
-    _run(
-        (
-            "ros2",
-            "run",
-            "bevfusion_bag_converter",
-            "convert_bag",
-            "--bag",
-            str(paths.input_bag),
-            "--sample-root",
-            str(paths.sample_root),
-            "--dataset",
-            paths.dataset_root.name,
-            "--front-camera",
-            options.front_camera,
-            "--rear-camera",
-            options.rear_camera,
-            "--sync-tolerance-ms",
-            str(options.sync_tolerance_ms),
-        ),
-        cwd=paths.sample_root,
-    )
-    if not completed_dataset(paths):
+    use_sensor_associations, association_topic = _association_options(options)
+    command = [
+        "ros2",
+        "run",
+        "bevfusion_bag_converter",
+        "convert_bag",
+        "--bag",
+        str(paths.input_bag),
+        "--sample-root",
+        str(paths.sample_root),
+        "--dataset",
+        paths.dataset_root.name,
+        "--front-camera",
+        options.front_camera,
+        "--rear-camera",
+        options.rear_camera,
+        "--sync-tolerance-ms",
+        str(options.sync_tolerance_ms),
+    ]
+    if use_sensor_associations:
+        command.extend(
+            (
+                "--use-sensor-associations",
+                "--association-topic",
+                association_topic,
+            )
+        )
+    _run(command, cwd=paths.sample_root)
+    if not completed_dataset(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
         raise RuntimeError("converter returned successfully without a complete dataset")
 
 
@@ -1062,7 +1279,12 @@ def _annotate(paths: PipelinePaths, options: argparse.Namespace) -> None:
             options.triton_url,
         )
     )
-    if not completed_output_bag(paths):
+    use_sensor_associations, association_topic = _association_options(options)
+    if not completed_output_bag(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
         raise RuntimeError("annotator returned successfully without a complete output bag")
 
 
@@ -1263,8 +1485,16 @@ def _track(
             report_staging.unlink()
 
 
-def _append_3d_tracks(paths: PipelinePaths) -> None:
-    if completed_tracked_output_bag(paths):
+def _append_3d_tracks(
+    paths: PipelinePaths,
+    use_sensor_associations: bool = False,
+    association_topic: str = DEFAULT_ASSOCIATION_TOPIC,
+) -> None:
+    if completed_tracked_output_bag(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
         print(
             f"[5/6] Reusing verified tracked bag: {paths.tracked_output_bag}",
             flush=True,
@@ -1297,7 +1527,11 @@ def _append_3d_tracks(paths: PipelinePaths) -> None:
     if replace_existing:
         command.append("--replace-existing")
     _run(command)
-    if not completed_tracked_output_bag(paths):
+    if not completed_tracked_output_bag(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
         raise RuntimeError(
             "3D tracking writer returned without a verified output bag"
         )
@@ -1350,6 +1584,7 @@ def _view(paths: PipelinePaths, rate: float) -> None:
 
 def run_pipeline(options: argparse.Namespace) -> PipelinePaths:
     paths = make_pipeline_paths(options)
+    use_sensor_associations, association_topic = _association_options(options)
     print(f"Input bag:      {paths.input_bag}")
     print(f"Dataset:        {paths.dataset_root}")
     print(f"BEV bag:        {paths.output_bag}")
@@ -1357,14 +1592,31 @@ def run_pipeline(options: argparse.Namespace) -> PipelinePaths:
     print(f"Detection JSON: {paths.detections_json}", flush=True)
     print(f"Tracking JSON:  {paths.tracking_json}", flush=True)
     print(f"Associations:   {paths.tracking_associations}", flush=True)
+    print(
+        "Sensor groups:  "
+        + (
+            f"enabled ({association_topic})"
+            if use_sensor_associations
+            else "disabled (legacy zero-offset matching)"
+        ),
+        flush=True,
+    )
 
-    if completed_dataset(paths):
+    if completed_dataset(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
         print(f"[1/6] Reusing completed dataset: {paths.dataset_root}", flush=True)
     else:
         print("[1/6] Converting input bag", flush=True)
         _convert(paths, options)
 
-    if completed_output_bag(paths):
+    if completed_output_bag(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    ):
         print(f"[2/6] Reusing completed BEV bag: {paths.output_bag}", flush=True)
     else:
         print("[2/6] Running BEVFusion annotation", flush=True)
@@ -1398,7 +1650,11 @@ def run_pipeline(options: argparse.Namespace) -> PipelinePaths:
     )
     if tracking_frames != frame_count:
         raise RuntimeError("tracking frame count changed after validation")
-    _append_3d_tracks(paths)
+    _append_3d_tracks(
+        paths,
+        use_sensor_associations,
+        association_topic,
+    )
     print(
         f"[6/6] Complete: {frame_count} frames, "
         f"{detection_count} detection rectangles, {track_count} tracks, "
@@ -1430,6 +1686,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--front-camera", default="fsp_l")
     parser.add_argument("--rear-camera", default="rsp_l")
     parser.add_argument("--sync-tolerance-ms", type=float, default=50.0)
+    parser.add_argument(
+        "--use-sensor-associations",
+        action="store_true",
+        help=(
+            "Select converter inputs from AssociationGroup records instead of "
+            "legacy zero-offset matching"
+        ),
+    )
+    parser.add_argument(
+        "--association-topic",
+        default=DEFAULT_ASSOCIATION_TOPIC,
+        help=(
+            "AssociationGroup topic used with --use-sensor-associations "
+            f"(default: {DEFAULT_ASSOCIATION_TOPIC})"
+        ),
+    )
     parser.add_argument("--triton-url", default=DEFAULT_TRITON_URL)
     parser.add_argument("--docker-image", default=DEFAULT_IMAGE)
     parser.add_argument("--triton-log", default=None)
@@ -1466,6 +1738,13 @@ def main(args: Optional[Sequence[str]] = None) -> int:
             or options.sync_tolerance_ms < 0.0
         ):
             raise ValueError("--sync-tolerance-ms must be finite and non-negative")
+        if options.use_sensor_associations and (
+            not options.association_topic.startswith("/")
+            or options.association_topic == "/"
+        ):
+            raise ValueError(
+                "--association-topic must be a non-root absolute ROS topic"
+            )
         if (
             not math.isfinite(options.startup_timeout_sec)
             or options.startup_timeout_sec <= 0.0

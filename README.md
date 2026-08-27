@@ -38,11 +38,14 @@ cp config/full_pipeline_docker.yaml config/full_pipeline_docker.local.yaml
 ```yaml
 input_bag: "/absolute/path/to/INPUT_BAG"
 output_bag: "/absolute/path/to/INPUT_BAG_bev"
+association: false
 ```
 
 The local override takes precedence when present. `output_bag` is the
 intermediate BEV bag; the final bag is created beside it with `_tracked`
-appended, so do not include `_tracked` in the configured path.
+appended, so do not include `_tracked` in the configured path. In association
+mode, the associated and BEV output paths are instead derived from `input_bag`
+as described below.
 
 Run the complete pipeline from the repository root:
 
@@ -61,6 +64,28 @@ Before tracking, the pipeline removes a BEV self-detection whose top-view
 footprint contains the sensor origin, then applies the pedestrian/vehicle
 overlap filter. Final 3D tracks use one mean box size per track while retaining
 each frame's detector-backed Z position and road-plane tilt.
+
+Leave `association: false` for the existing zero-offset synchronisation path;
+the configured FastLIO bag is passed directly to offline-ADAS. With
+`association: true`, `input_bag` still names the plain FastLIO bag directory.
+The wrapper first generates `<input_bag>_associated` (or fully validates and
+reuses it), then passes that associated bag to offline-ADAS. It writes the BEV
+bag as `<input_bag>_associated_bev` and the final bag as
+`<input_bag>_associated_bev_tracked`, in the same directory as `input_bag`.
+The configured `output_bag` is used only when `association: false`.
+Association mode reads `/multi_lidar_cam_association/groups` directly and never
+retimes or rematches the selected sensor records. The wrapper locates the
+`multi_lidar_cam_association` repository beside this repository; alternatively,
+set `MULTI_LIDAR_CAM_ASSOCIATION_SOURCE` to its absolute source path. That
+package is mounted, linked, built, and run only in association mode. Association
+generation requires `input_bag` to be a rosbag directory rather than a path to
+one `.mcap` file.
+
+With `association: false`, the Docker wrapper creates the configured output
+parent directory when needed. `output_bag` names the intermediate BEV-annotated
+bag, and the final tracking bag is written beside it with `_tracked` appended.
+Association mode additionally builds `multi_lidar_cam_association` so its
+message definitions are available to the converter.
 
 To view a completed bag, open a new terminal and run:
 

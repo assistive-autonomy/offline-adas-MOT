@@ -1,7 +1,11 @@
-# Both paths must be absolute. The input may be a rosbag directory or one
-# .mcap file.
-input_bag: "/mnt/data/test_data/output/2026_07_24-13_54_12_haymarket_waverley01_fastlio"
+# Both paths must be absolute. The input may be a rosbag directory; a single
+# .mcap file is also supported when association is false.
+input_bag: "/absolute/path/to/input_fastlio_bag"
 
-# This is the intermediate BEV-annotated bag. The final tracking bag is
-# written beside it with the suffix "_tracked".
-output_bag: "/mnt/data/bevfusion_data/output/2026_07_24-13_54_12_haymarket_waverley01_fastlio_bev"
+# Used as the intermediate BEV bag when association is false. When association
+# is true, the wrapper automatically uses <input_bag>_associated_bev instead.
+output_bag: "/absolute/path/to/input_fastlio_bag_bev"
+
+# true generates (or validates and reuses) an associated bag from input_bag
+# before offline-ADAS runs. false sends input_bag directly to the legacy path.
+association: false
