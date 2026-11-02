@@ -1250,8 +1250,11 @@ def clear_static_overlap(
             or not first_track[int(first_frames[0])]["is_static"]
         ):
             continue
-        first_polygon = box_corners(first_track[int(first_frames[0])])
+        first_box = first_track[int(first_frames[0])]
+        pedestrian = class_group(str(first_box["object_class"])) == 1
+        first_polygon = box_corners(first_box)
         first_area = abs(_signed_polygon_area(first_polygon))
+        first_dynamic_intersection: int | None = None
         for second_index, second_track in enumerate(tracks):
             if first_index == second_index:
                 continue
@@ -1263,13 +1266,44 @@ def clear_static_overlap(
                 continue
             overlap = 0.0
             for frame in second_frames:
-                overlap += _intersection_area(
+                intersection = _intersection_area(
                     first_polygon,
                     box_corners(second_track[int(frame)]),
-                ) / first_area
+                )
+                overlap += intersection / first_area
+                if pedestrian and intersection > 0.0:
+                    frame_index = int(frame)
+                    if (
+                        first_dynamic_intersection is None
+                        or frame_index < first_dynamic_intersection
+                    ):
+                        first_dynamic_intersection = frame_index
             if overlap >= threshold:
                 remove[first_index] = True
-                break
+                if not pedestrian:
+                    break
+        if (
+            pedestrian
+            and remove[first_index]
+            and first_dynamic_intersection is not None
+        ):
+            # Later spatial conflicts must not erase earlier independently
+            # observed pedestrians. Retain only the uncontested prefix backed
+            # by at least two original same-frame detector observations. Never
+            # keep interpolated copies or invent/link a new track identity.
+            prefix_frames = [
+                int(frame)
+                for frame in first_frames
+                if int(frame) < first_dynamic_intersection
+                and first_track[int(frame)].get("_source_frame_index")
+                == int(frame)
+            ]
+            if len(prefix_frames) >= 2:
+                prefix: Track = [None] * len(first_track)
+                for frame in prefix_frames:
+                    prefix[frame] = copy(first_track[frame])
+                tracks[first_index] = prefix
+                remove[first_index] = False
     return [track for index, track in enumerate(tracks) if not remove[index]]
 
 
